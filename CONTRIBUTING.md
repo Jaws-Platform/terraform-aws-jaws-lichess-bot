@@ -133,10 +133,10 @@ Releases are managed by [Release Please](https://github.com/googleapis/release-p
 - On every push to `main`, the `release-please` workflow opens or updates a
   release pull request authored by `jaws-platform-release-bot[bot]`, a GitHub
   App owned by the `Jaws-Platform` organization and installed on its
-  repositories only (Contents and Pull requests, read and write). The
-  repository secrets `RELEASE_BOT_CLIENT_ID` and `RELEASE_BOT_PRIVATE_KEY` are
-  its credentials. CI runs on
-  it like any other pull request.
+  repositories only (Contents and Pull requests, read and write). Its
+  credentials, `RELEASE_BOT_CLIENT_ID` and `RELEASE_BOT_PRIVATE_KEY`, are
+  secrets of the repository's `release` environment, which deploys from
+  `main` only. CI runs on it like any other pull request.
 - **Merging the Release Please pull request is the deliberate, human-reviewed
   act that releases a version.** Nobody creates tags by hand.
 - The Terraform Registry picks up every tag and publishes it as

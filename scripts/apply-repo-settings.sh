@@ -74,4 +74,19 @@ else
   echo "    created"
 fi
 
+echo "==> Environment release: deployable from main only, no reviewer"
+# Release Please runs in it, and its secrets are the release App's keys
+# (RELEASE_BOT_CLIENT_ID, RELEASE_BOT_PRIVATE_KEY). Main only, so no branch or
+# pull request workflow reads them; no reviewer, so a merge still releases.
+gh api -X PUT "repos/$REPO/environments/release" --input - >/dev/null <<'JSON'
+{ "deployment_branch_policy": { "protected_branches": false, "custom_branch_policies": true } }
+JSON
+has_main="$(gh api "repos/$REPO/environments/release/deployment-branch-policies" \
+  --jq '[.branch_policies[] | select(.name == "main")] | length')"
+if [[ "$has_main" == "0" ]]; then
+  gh api -X POST "repos/$REPO/environments/release/deployment-branch-policies" \
+    -f name=main -f type=branch >/dev/null
+  echo "    added the main branch policy"
+fi
+
 echo "==> Done. Verify at https://github.com/$REPO/settings/rules"

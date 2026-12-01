@@ -18,6 +18,9 @@ jobs:
   release-please:
     name: release-please
     runs-on: ubuntu-latest
+    # The release App's keys are secrets of the `release` environment, which
+    # deploys from main only, so no branch or pull request workflow reads them.
+    environment: release
     permissions:
       contents: write
       pull-requests: write
