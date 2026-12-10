@@ -101,7 +101,7 @@ def docker(*args):
                           result, container["restart"], container["revision"], container["attempt"]]))
     elif op == "create":
         assert container is None and "--pull=never" in params and "--restart=no" in params
-        assert Path(params[params.index("--env-file") + 1]).read_text() == "LICHESS_BOT_TOKEN=fixture-token\n"
+        assert Path(params[params.index("--env-file") + 1]).read_text() == "LICHESS_TOKEN=fixture-token\n"
         sequence = ROOT / "sequence"
         number = 1 + (int(sequence.read_text()) if sequence.exists() else 0)
         sequence.write_text(str(number))

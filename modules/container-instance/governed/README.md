@@ -22,7 +22,7 @@ AWS_REGION='us-east-1'
 INSTANCE_ID='i-0123456789abcdef0'
 IMAGE_REPOSITORY='111111111111.dkr.ecr.us-east-1.amazonaws.com/lichess-bot'
 BOT_NAME='ExampleDevBot'
-SECRET_PARAMETERS='LICHESS_BOT_TOKEN=/example/dev/lichess-token'
+SECRET_PARAMETERS='LICHESS_TOKEN=/example/dev/lichess-token'
 CONTAINER_ENV=''
 LOG_GROUP='/example/dev/lichess-bot'
 RECORDS_BUCKET='example-dev-bot-records'
@@ -35,7 +35,7 @@ HEALTH_SECONDS='90'
 HEALTH_LOG_PATTERN='awaiting challenges'
 ```
 
-The installed bot image must write records as UID/GID 1000 and use SIGINT to stop receiving challenges and finish active games. The helper expects the fresh container's logs to show `Welcome <BOT_NAME>!` and the configured readiness text. It checks the running container ID and full Docker image ID against the local receipt. Preserve the Docker log stream and confirm the dev Lichess connection independently during qualification.
+The JAWS bot image reads `LICHESS_TOKEN`. If the deployment configures `ENGINE_HASH_MB` or `ENGINE_MOVE_OVERHEAD_MS`, set those in `CONTAINER_ENV` and use the same values when measuring the image's effective engine settings. The installed bot image must write records as UID/GID 1000 and use SIGINT to stop receiving challenges and finish active games. The helper expects the fresh container's logs to show `Welcome <BOT_NAME>!` and the configured readiness text. It checks the running container ID and full Docker image ID against the local receipt. Preserve the Docker log stream and confirm the dev Lichess connection independently during qualification.
 
 Use a persistent encrypted filesystem for `/var/lib/braveheart-governed`. The directory holds the attempt journal, outbox, shipped pairs and the original PGNs. Retain the attempt journal with its receipts across host recovery. A systemd timer can run `/usr/bin/python3 /opt/braveheart-governed/v1/adapter.py sync-records` for the usual periodic upload. Each service change uses the final flush before releasing the old container name. The existing V1 timer calls a different entry point and should stay off this dedicated host.
 
