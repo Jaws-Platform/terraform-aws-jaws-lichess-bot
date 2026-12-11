@@ -1,0 +1,507 @@
+#!/usr/bin/env python3
+"""Braveheart singleton adapter for the JAWS Worker v0.1.0 host protocol."""
+
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+import re
+import runpy
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path("/var/lib/braveheart-governed")
+CONFIG = Path("/etc/braveheart-governed/config.env")
+RECORDS = ROOT / "records"
+RECORDS_STATE = ROOT / "records-state"
+NAME = "app"
+LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+ECR = re.compile(r"[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9]+(?:[._/-][a-z0-9]+)*")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+DOCKER_STATE = (
+    "[{{json .Id}},{{json .Config.Image}},{{json .Image}},{{json .State.Status}},"
+    '{{json .HostConfig.RestartPolicy.Name}},{{json (index .Config.Labels "braveheart.revision")}},'
+    '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}}]'
+)
+
+
+class Hold(Exception):
+    """The host needs a retry or investigation before it can proceed."""
+
+
+class CommandRejected(Hold):
+    """A command returned a failure response, with no timeout."""
+
+
+def revision():
+    return "rev-" + uuid.uuid4().hex
+
+
+def command(*args, timeout=10, data=None):
+    try:
+        return subprocess.run(args, input=data, check=True, capture_output=True, timeout=timeout)
+    except (subprocess.SubprocessError, OSError) as exc:
+        # AWS errors and container logs can contain private details.
+        operation = " ".join(args[:2])
+        error = CommandRejected if isinstance(exc, subprocess.CalledProcessError) else Hold
+        raise error(f"{operation} failed ({type(exc).__name__})") from None
+
+
+def docker(*args, **kwargs):
+    return command("docker", *args, **kwargs).stdout.decode().strip()
+
+
+def actual():
+    ids = docker("ps", "-aq", "--no-trunc", "--filter", f"name=^/{NAME}$", timeout=5).splitlines()
+    if not ids:
+        return None
+    if len(ids) != 1:
+        raise Hold("container name is ambiguous")
+    raw = docker("container", "inspect", "--format", DOCKER_STATE, ids[0], timeout=5)
+    return dict(zip(
+        ("id", "image", "image_id", "status", "restart", "revision", "attempt", "network_mode"),
+        json.loads(raw),
+    ))
+
+
+def matches(container, wanted):
+    return container is not None and container["restart"] == "no" and all(
+        container.get(key) == value for key, value in wanted.items()
+    )
+
+
+def observation(state, current=None):
+    current = current or {}
+    return {key: current.get(key, "") for key in ("revision", "attempt", "image")} | {"state": state}
+
+
+def flush_records(config, records, final):
+    # Use the V1 PGN parser, archive layout, outbox and ordered PGN/metadata upload.
+    ctx = records["Context"](config["IMAGE_REPOSITORY"], config["BOT_NAME"], config["INSTANCE_ID"])
+    counts = records["stage_all"](
+        RECORDS, RECORDS_STATE, ctx, time.time(),
+        min_age_seconds=0 if final else records["MIN_AGE_SECONDS"],
+    )
+    if counts["unparseable"]:
+        raise Hold("completed game cannot be placed in the archive")
+    outbox, shipped = RECORDS_STATE / "outbox", RECORDS_STATE / "shipped"
+    pending = {path.relative_to(outbox / "pgn").with_suffix("") for path in (outbox / "pgn").rglob("*.pgn")}
+    pending.update(path.relative_to(outbox / "meta").with_suffix("") for path in (outbox / "meta").rglob("*.json"))
+    for stem in sorted(pending):
+        pgn = Path("pgn") / stem.with_suffix(".pgn")
+        meta = Path("meta") / stem.with_suffix(".json")
+        pgn_data = ((outbox if (outbox / pgn).exists() else shipped) / pgn).read_bytes()
+        meta_path = (outbox if (outbox / meta).exists() else shipped) / meta
+        sidecar = json.loads(meta_path.read_text())
+        digest = sidecar["engine_version"].replace("sha256-", "sha256:", 1)
+        if not DIGEST.fullmatch(digest) or sidecar["sha256"] != hashlib.sha256(pgn_data).hexdigest():
+            raise Hold("invalid digest or checksum in the records outbox")
+        image = f"{ctx.image_repository}@{digest}"
+        if sidecar["image"] != image:
+            if meta_path != outbox / meta:
+                raise Hold("shipped metadata has unexpected image provenance")
+            sidecar["image"] = image
+            # The V1 uploader only sees the renamed file, including after a retry.
+            # Keep the temporary file outside its outbox trees.
+            with tempfile.NamedTemporaryFile(mode="w", dir=RECORDS_STATE, delete=False) as tmp:
+                temporary = Path(tmp.name)
+                json.dump(sidecar, tmp, sort_keys=True, ensure_ascii=False)
+                tmp.write("\n")
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            temporary.replace(meta_path)
+    # Keep the V1 one-way upload and retain local source PGNs after shipping.
+    records["upload"](RECORDS_STATE, config["RECORDS_BUCKET"], config.get("RECORDS_PREFIX", "records/"))
+    records["mark_shipped"](RECORDS_STATE)
+
+
+class Journal:
+    def __init__(self, db):
+        self.db = db
+        db.execute("PRAGMA synchronous=FULL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS current (singleton INTEGER PRIMARY KEY CHECK (singleton=1), value TEXT);
+            CREATE TABLE IF NOT EXISTS attempts (
+                attempt TEXT PRIMARY KEY, expected TEXT NOT NULL, image TEXT NOT NULL,
+                phase TEXT NOT NULL, candidate TEXT, outcome TEXT
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt ON attempts ((1)) WHERE outcome IS NULL;
+        """)
+
+    def current(self):
+        row = self.db.execute("SELECT value FROM current").fetchone()
+        return json.loads(row[0]) if row else None
+
+    def pending(self):
+        return self.db.execute("SELECT attempt FROM attempts WHERE outcome IS NULL").fetchone()
+
+    def attempt(self, attempt):
+        return self.db.execute("SELECT * FROM attempts WHERE attempt=?", (attempt,)).fetchone()
+
+    def claim(self, attempt, expected, image):
+        with self.db:
+            self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'prepare', NULL, NULL)", (attempt, expected, image))
+
+    def reject(self, attempt, expected, image, current):
+        receipt = observation("rejected", current)
+        with self.db:
+            self.db.execute(
+                "INSERT INTO attempts VALUES (?, ?, ?, 'rejected', NULL, ?)",
+                (attempt, expected, image, json.dumps(receipt)),
+            )
+        return receipt
+
+    def move(self, attempt, phase, candidate=None):
+        with self.db:
+            self.db.execute(
+                "UPDATE attempts SET phase=?, candidate=coalesce(?, candidate) WHERE attempt=?",
+                (phase, json.dumps(candidate) if candidate else None, attempt),
+            )
+
+    def finish(self, attempt, status, current):
+        receipt = observation(status, current)
+        with self.db:
+            self.db.execute("UPDATE attempts SET outcome=? WHERE attempt=?", (json.dumps(receipt), attempt))
+            self.db.execute("REPLACE INTO current VALUES (1, ?)", (json.dumps(current),))
+        return receipt
+
+
+class Host:
+    def __init__(self, config, records, journal):
+        self.config = config
+        self.records = records
+        self.journal = journal
+        self.repository = config["IMAGE_REPOSITORY"]
+        self.bot = config["BOT_NAME"]
+        self.stop_signal = config["STOP_SIGNAL"]
+        self.poll_seconds = float(config["STOP_POLL_SECONDS"])
+        self.drain_seconds = int(config["DRAIN_SECONDS"])
+        self.health_seconds = int(config["HEALTH_SECONDS"])
+        self.ready_marker = config["HEALTH_LOG_PATTERN"]
+        self.container_env = dict(shlex_pair(entry) for entry in config.get("CONTAINER_ENV", "").split())
+        lichess_enabled = self.container_env.get("LICHESS_ENABLED", "true")
+        if lichess_enabled not in ("true", "false"):
+            raise Hold("LICHESS_ENABLED must be true or false")
+        self.offline = lichess_enabled == "false"
+        if not (
+            ECR.fullmatch(self.repository) and LABEL.fullmatch(self.bot)
+            and config["RECORDS_BUCKET"] and config["RECORDS_CONTAINER_PATH"].startswith("/")
+            and re.fullmatch(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})", config["INSTANCE_ID"])
+            and self.stop_signal == "SIGINT" and self.ready_marker
+            and self.poll_seconds > 0 and self.drain_seconds > 0 and self.health_seconds > 0
+        ):
+            raise Hold("invalid dedicated host configuration")
+        os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = config["AWS_REGION"]
+
+    def validate_image(self, image):
+        repo, sep, digest = image.partition("@")
+        if not sep or repo != self.repository or not DIGEST.fullmatch(digest):
+            raise Hold("image must pin a digest in the enrolled ECR repository")
+
+    def observe(self):
+        current = self.journal.current()
+        if self.journal.pending():
+            return observation("uncertain")
+        if current and self.running(current):
+            return observation("ready", current)
+        return observation("uncertain")
+
+    def running(self, wanted):
+        expected = wanted | {"status": "running"}
+        if self.offline:
+            expected["network_mode"] = "none"
+        return matches(actual(), expected)
+
+    def offline_smoke(self, attempt, image):
+        self.validate_image(image)
+        if not self.offline:
+            raise Hold("offline smoke requires Lichess to be disabled")
+        current = self.journal.current()
+        if (self.journal.pending() or not current or current["attempt"] != attempt
+                or current["image"] != image or not self.running(current)):
+            raise Hold("the enrolled offline revision is not running")
+        self.resolved_environment()
+        details = json.loads(docker("exec", current["id"], "python", "/opt/beacon_bot.py", "smoke", timeout=90))
+        if not self.running(current):
+            raise Hold("the offline revision changed while verification was running")
+        if not all(details[key] is True for key in ("uciok", "readyok", "config_valid", "secret_resolved")):
+            raise Hold("the offline image did not confirm engine, configuration and secret checks")
+        if details["self_game"]["result"] not in ("1-0", "0-1", "1/2-1/2"):
+            raise Hold("the offline self-game did not finish")
+        return {"state": "ready", "outcome": "pass", "attempt": attempt, "image": image,
+                "revision": current["revision"], "network_mode": "none", "details": details}
+
+    def image_id(self, image):
+        image_id = json.loads(docker("image", "inspect", "--format", "{{json .Id}}", image))
+        if not DIGEST.fullmatch(image_id):
+            raise Hold("Docker returned an invalid image ID")
+        return image_id
+
+    def pull(self, image, previous):
+        registry = self.repository.split("/", 1)[0]
+        token = command("aws", "ecr", "get-login-password", timeout=20).stdout
+        docker("login", "--username", "AWS", "--password-stdin", registry, data=token, timeout=20)
+        docker("pull", "--quiet", image, timeout=300)
+        if previous:
+            docker("pull", "--quiet", previous["image"], timeout=300)
+            if self.image_id(previous["image"]) != previous["image_id"]:
+                raise Hold("retained predecessor does not match its running image ID")
+        return self.image_id(image)
+
+    def resolved_environment(self):
+        env = self.container_env.copy()
+        for entry in self.config["SECRET_PARAMETERS"].split():
+            name, parameter = shlex_pair(entry)
+            if name == "LICHESS_ENABLED":
+                raise Hold("a runtime secret cannot override LICHESS_ENABLED")
+            # JSON preserves the exact value, including any trailing whitespace.
+            value = json.loads(command(
+                "aws", "ssm", "get-parameter", "--name", parameter,
+                "--with-decryption", "--query", "Parameter.Value", "--output", "json", timeout=20,
+            ).stdout)
+            if not isinstance(value, str) or not value or any(c in value for c in "\r\n\x00"):
+                raise Hold("invalid runtime secret value")
+            env[name] = value
+        if not self.config["SECRET_PARAMETERS"].split():
+            raise Hold("missing runtime secret reference")
+        return env
+
+    @contextlib.contextmanager
+    def environment(self):
+        env = self.resolved_environment()
+        with tempfile.TemporaryFile(mode="w+", dir="/run") as file:
+            for name, value in env.items():
+                file.write(f"{name}={value}\n")
+            file.flush()
+            # The Docker client reads this file. It disappears even if we are killed.
+            yield f"/proc/{os.getpid()}/fd/{file.fileno()}"
+
+    def ship(self, final):
+        flush_records(self.config, self.records, final)
+
+    def drain(self, attempt, phase, wanted):
+        container = actual()
+        if container:
+            if not matches(container, wanted):
+                raise Hold("unexpected container during drain")
+            if container["status"] == "running" and self.journal.attempt(attempt)["phase"] == phase:
+                # The intent is durable before SIGINT. A lost acknowledgement must
+                # never turn into a second SIGINT (the bot can abort the game).
+                self.journal.move(attempt, phase + "-signaled")
+                docker("kill", f"--signal={self.stop_signal}", container["id"])
+            deadline = time.monotonic() + self.drain_seconds
+            while container and container["status"] == "running":
+                if time.monotonic() >= deadline:
+                    raise Hold("drain still awaiting graceful exit")
+                time.sleep(self.poll_seconds)
+                container = actual()
+                if container and not matches(container, wanted):
+                    raise Hold("container changed during drain")
+            if container and container["status"] not in ("created", "exited"):
+                raise Hold("cannot establish that the predecessor exited")
+        self.ship(final=True)
+        if container:
+            docker("rm", container["id"])
+        if actual() is not None:
+            raise Hold("container name is still occupied after drain")
+
+    def launch(self, wanted, env_path):
+        image = wanted["image"]
+        container = actual()
+        if container is None:
+            if self.image_id(image) != wanted["image_id"]:
+                raise Hold("pinned image is unavailable or changed")
+            digest_dir = RECORDS / image.split("@", 1)[1].replace(":", "-", 1)
+            digest_dir.mkdir(parents=True, exist_ok=True)
+            os.chown(digest_dir, 1000, 1000)
+            try:
+                network = ("--network", "none") if self.offline else ()
+                docker(
+                    "create", "--name", NAME, "--pull=never", "--restart=no",
+                    *network,
+                    "--label", "braveheart.revision=" + wanted["revision"],
+                    "--label", "braveheart.attempt=" + wanted["attempt"],
+                    "--log-driver", "awslogs",
+                    "--log-opt", "awslogs-region=" + self.config["AWS_REGION"],
+                    "--log-opt", "awslogs-group=" + self.config["LOG_GROUP"],
+                    "--log-opt", "awslogs-stream=app-" + wanted["revision"],
+                    "--env-file", env_path, "--volume", f"{digest_dir}:{self.config['RECORDS_CONTAINER_PATH']}",
+                    image,
+                )
+            except CommandRejected:
+                if actual() is None:
+                    return None
+                # Docker may have created the named container before returning
+                # an error. Reconcile it using the same launch intent.
+            container = actual()
+        if not matches(container, wanted):
+            raise Hold("created container does not match the pinned image and revision")
+        if container["status"] == "created":
+            try:
+                docker("start", container["id"], timeout=30)
+            except CommandRejected:
+                after = actual()
+                if matches(after, wanted | {"id": container["id"]}) and after["status"] in ("created", "exited"):
+                    return None
+                if not matches(after, wanted | {"id": container["id"], "status": "running"}):
+                    raise
+        time.sleep(self.health_seconds)
+        ready = actual()
+        if not matches(ready, wanted | {"id": container["id"], "status": "running"}):
+            return None
+        log = command("docker", "logs", "--tail", "200", ready["id"])
+        lines = (log.stdout + log.stderr).decode(errors="replace").lower()
+        if self.ready_marker.lower() not in lines:
+            return None
+        if not self.offline and f"welcome {self.bot.lower()}!" not in lines:
+            return None
+        if self.running(wanted | {"id": ready["id"]}):
+            return wanted | {"id": ready["id"]}
+        return None
+
+    def apply(self, attempt, expected, image):
+        self.validate_image(image)
+        journal = self.journal
+        previous = journal.current()
+        receipt = journal.attempt(attempt)
+        if receipt:
+            if (expected or "", image) != (receipt["expected"], receipt["image"]):
+                raise Hold("attempt already binds different inputs")
+            if receipt["outcome"] is not None:
+                return json.loads(receipt["outcome"])
+        else:
+            if journal.pending():
+                raise Hold("a different attempt needs reconciliation")
+            if expected is None:
+                if previous is not None or actual() is not None:
+                    raise Hold("initialization requires an empty dedicated host")
+            elif previous is None or self.observe()["state"] != "ready":
+                raise Hold("the running predecessor cannot be verified")
+            elif expected != previous["revision"]:
+                return journal.reject(attempt, expected, image, previous)
+            journal.claim(attempt, expected or "", image)
+
+        with contextlib.ExitStack() as stack:
+            try:
+                env_path = stack.enter_context(self.environment())
+            except (Hold, OSError, ValueError) as exc:
+                if journal.attempt(attempt)["phase"] != "prepare":
+                    raise
+                print(f"braveheart-governed: runtime environment preparation failed ({type(exc).__name__})",
+                      file=sys.stderr)
+                return journal.finish(attempt, "failed", previous)
+            phase = journal.attempt(attempt)["phase"]
+            if phase == "prepare":
+                try:
+                    image_id = self.pull(image, previous)
+                except Hold as exc:
+                    print(f"braveheart-governed: {exc}", file=sys.stderr)
+                    return journal.finish(attempt, "failed", previous)
+                candidate = {"revision": revision(), "attempt": attempt, "image": image, "image_id": image_id}
+                phase = "drain-old" if previous else "candidate"
+                journal.move(attempt, phase, candidate)
+            candidate = json.loads(journal.attempt(attempt)["candidate"])
+            if phase.startswith("drain-old"):
+                self.drain(attempt, "drain-old", previous)
+                phase = "candidate"
+                journal.move(attempt, phase)
+            if phase == "candidate":
+                current = self.launch(candidate, env_path)
+                if current:
+                    return journal.finish(attempt, "ready", current)
+                phase = "drain-candidate"
+                journal.move(attempt, phase)
+            if phase.startswith("drain-candidate"):
+                self.drain(attempt, "drain-candidate", candidate)
+                if previous is None:
+                    return journal.finish(attempt, "failed", None)
+                candidate = {key: previous[key] for key in ("image", "image_id")}
+                candidate.update(revision=revision(), attempt="rollback-" + uuid.uuid4().hex)
+                phase = "rollback"
+                journal.move(attempt, phase, candidate)
+            if phase == "rollback":
+                current = self.launch(candidate, env_path)
+                if current:
+                    return journal.finish(attempt, "rolled-back", current)
+                phase = "drain-rollback"
+                journal.move(attempt, phase)
+            if phase.startswith("drain-rollback"):
+                self.drain(attempt, "drain-rollback", candidate)
+                return journal.finish(attempt, "failed", None)
+            raise Hold("unrecognized attempt phase")
+
+
+def shlex_pair(entry):
+    name, sep, value = entry.partition("=")
+    if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", name):
+        raise Hold("invalid environment entry")
+    return name, value
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="operation", required=True)
+    sub.add_parser("sync-records")
+    sub.add_parser("observe").add_argument("attempt")
+    seed = sub.add_parser("initialize")
+    seed.add_argument("attempt")
+    seed.add_argument("image")
+    apply = sub.add_parser("apply")
+    apply.add_argument("attempt")
+    apply.add_argument("expected")
+    apply.add_argument("image")
+    smoke = sub.add_parser("offline-smoke")
+    smoke.add_argument("attempt")
+    smoke.add_argument("image")
+    args = parser.parse_args()
+    expected = getattr(args, "expected", None)
+    attempt = getattr(args, "attempt", None)
+    if (attempt is not None and not LABEL.fullmatch(attempt)) or (expected is not None and not LABEL.fullmatch(expected)):
+        parser.error("invalid attempt or expected revision")
+
+    observing = args.operation == "observe"
+    os.umask(0o077)
+    try:
+        ROOT.mkdir(mode=0o700, exist_ok=True)
+        with (ROOT / "adapter.lock").open("a") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if observing:
+                    print(json.dumps(observation("busy")))
+                    return 0
+                raise Hold("another host operation owns the lock") from None
+            records = runpy.run_path(str(Path(__file__).with_name("container-records-sync.py")))
+            config = records["load_config"](CONFIG)
+            with contextlib.closing(sqlite3.connect(ROOT / "journal.sqlite3")) as db:
+                db.row_factory = sqlite3.Row
+                host = Host(config, records, Journal(db))
+                if observing:
+                    result = host.observe()
+                elif args.operation == "sync-records":
+                    host.ship(final=False)
+                    return 0
+                elif args.operation == "offline-smoke":
+                    result = host.offline_smoke(attempt, args.image)
+                else:
+                    result = host.apply(attempt, expected, args.image)
+        print(json.dumps(result))
+        return 0 if result["state"] in ("ready", "uncertain") else 1
+    except (Hold, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        detail = str(exc) if isinstance(exc, Hold) else type(exc).__name__
+        print(f"braveheart-governed: {detail}", file=sys.stderr)
+        if observing:
+            print(json.dumps(observation("uncertain")))
+            return 0
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

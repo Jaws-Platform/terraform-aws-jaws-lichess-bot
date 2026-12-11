@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "2.2",
+  "description": "Braveheart governed host v1: apply",
+  "parameters": {
+    "Attempt": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "ExpectedRevision": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$"
+    },
+    "Image": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^[0-9]{12}[.]dkr[.]ecr[.][a-z0-9-]+[.]amazonaws[.]com/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$"
+    }
+  },
+  "mainSteps": [
+    {
+      "action": "aws:runShellScript",
+      "name": "apply",
+      "precondition": {
+        "StringEquals": [
+          "platformType",
+          "Linux"
+        ]
+      },
+      "inputs": {
+        "timeoutSeconds": "3600",
+        "runCommand": [
+          "set -eu",
+          "cd /opt/braveheart-governed/v1",
+          "printf '%s\\n' '90a6e26bb78308d7141964f1f51aa233f6f0c814c7d823221ba4f25408fdc20e  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
+          "exec /usr/bin/systemd-run --quiet --wait --collect --property=Type=exec /usr/bin/python3 /opt/braveheart-governed/v1/adapter.py apply \"${SSM_Attempt:?Attempt required}\" \"${SSM_ExpectedRevision:?ExpectedRevision required}\" \"${SSM_Image:?Image required}\""
+        ]
+      }
+    }
+  ]
+}
