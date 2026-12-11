@@ -27,6 +27,9 @@ STOP_POLL_SECONDS='0.05'
 HEALTH_SECONDS='1'
 HEALTH_LOG_PATTERN='awaiting challenges'
 ENV
+if [ "$scenario" = offline ]; then
+  sed -i "s/^CONTAINER_ENV=.*/CONTAINER_ENV='LICHESS_ENABLED=false'/; s/^HEALTH_LOG_PATTERN=.*/HEALTH_LOG_PATTERN='Braveheart offline service ready'/" /etc/braveheart-governed/config.env
+fi
 export PATH="/fixture-bin:$PATH"
 # python:3.12-slim installs Python in /usr/local.
 test -x /usr/bin/python3 || ln -s /usr/local/bin/python3 /usr/bin/python3

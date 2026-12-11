@@ -45,6 +45,12 @@ def live(container):
 
 
 def bot(container):
+    info = ROOT / f"{container['id']}.log"
+    if container["network_mode"] == "none":
+        signal.signal(signal.SIGINT, lambda _signal, _frame: sys.exit(0))
+        info.write_text("Braveheart offline service ready\n")
+        signal.pause()
+        return 0
     with (ROOT / "identity.lock").open("a") as identity:
         try:
             fcntl.flock(identity, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -72,7 +78,6 @@ def bot(container):
 
         signal.signal(signal.SIGINT, finish)
         emit("identity-acquired", image=container["image"], attempt=container["attempt"])
-        info = ROOT / f"{container['id']}.log"
         info.write_text("Welcome FixtureBot!\nYou're connected and awaiting challenges.\n"
                         if not container["image"].endswith("c" * 64) else "Candidate health check failed.\n")
         signal.pause()
@@ -98,15 +103,20 @@ def docker(*args):
         assert container and params[-1] == container["id"]
         result = ("running" if live(container) else "exited") if "pid" in container else "created"
         print(json.dumps([container["id"], container["image"], image_id(container["image"]),
-                          result, container["restart"], container["revision"], container["attempt"]]))
+                          result, container["restart"], container["revision"], container["attempt"],
+                          container["network_mode"]]))
     elif op == "create":
         assert container is None and "--pull=never" in params and "--restart=no" in params
-        assert Path(params[params.index("--env-file") + 1]).read_text() == "LICHESS_TOKEN=fixture-token\n"
+        network = params[params.index("--network") + 1] if "--network" in params else "default"
+        env = {line for line in Path(params[params.index("--env-file") + 1]).read_text().splitlines()}
+        assert env == ({"LICHESS_ENABLED=false", "LICHESS_TOKEN=fixture-token"} if network == "none"
+                       else {"LICHESS_TOKEN=fixture-token"})
         sequence = ROOT / "sequence"
         number = 1 + (int(sequence.read_text()) if sequence.exists() else 0)
         sequence.write_text(str(number))
         container = dict(
             id=f"container-{number}", game=f"Dv{number:06}", image=params[-1], restart="no",
+            network_mode=network,
             volume=params[params.index("--volume") + 1].split(":", 1)[0],
             attempt=next(item.split("=", 1)[1] for item in params if item.startswith("braveheart.attempt=")),
             revision=next(item.split("=", 1)[1] for item in params if item.startswith("braveheart.revision=")),
@@ -132,6 +142,11 @@ def docker(*args):
     elif op == "logs":
         assert container and params[-1] == container["id"]
         print((ROOT / f"{container['id']}.log").read_text(), end="")
+    elif op == "exec":
+        assert container and live(container) and container["network_mode"] == "none"
+        assert params == [container["id"], "python", "/opt/beacon_bot.py", "smoke"]
+        print(json.dumps({"uciok": True, "readyok": True, "config_valid": True,
+                          "secret_resolved": True, "self_game": {"result": "1-0"}}))
     elif op == "kill":
         assert container and params == ["--signal=SIGINT", container["id"]]
         os.kill(container["pid"], signal.SIGINT)
@@ -145,6 +160,8 @@ def docker(*args):
 def aws(*args):
     if args[:2] == ("ssm", "get-parameter"):
         assert args[3] == "/dev-fixture/lichess-token"
+        if (ROOT / "missing-secret").exists():
+            return 1
         print('"fixture-token"')
     elif args == ("ecr", "get-login-password"):
         print("fixture-registry")

@@ -209,6 +209,40 @@ def interrupted():
                  reconciled=recovered, explicit_rollback=restored)
 
 
+def offline():
+    seed = bootstrap()
+    deployed = result(apply("offline-candidate", seed, CANDIDATE))
+    assert deployed == observe("offline-candidate")
+
+    def smoke(name="offline-candidate", image=CANDIDATE):
+        return doc("offline-smoke", Attempt=attempt(name), Image=image)
+
+    accepted = result(smoke())
+    assert accepted["outcome"] == "pass" and accepted["revision"] == deployed["revision"]
+    assert accepted["network_mode"] == "none" and result(smoke()) == accepted
+    assert result(smoke("stale"), 1) is None
+    assert result(smoke(image=BASELINE), 1) is None
+
+    missing = ROOT / "missing-secret"
+    missing.touch()
+    assert result(smoke(), 1) is None
+    missing.unlink()
+
+    running = CONTAINER.read_text()
+    CONTAINER.write_text(json.dumps(json.loads(running) | {"network_mode": "default"}))
+    assert observe("network-drift")["state"] == "uncertain"
+    assert result(smoke(), 1) is None
+    CONTAINER.write_text(running)
+
+    restored = result(apply("offline-rollback", deployed, BASELINE))
+    assert restored == observe("offline-rollback") and restored["image"] == BASELINE
+    rollback_gate = result(smoke("offline-rollback", BASELINE))
+    assert rollback_gate["outcome"] == "pass" and rollback_gate["revision"] == restored["revision"]
+    assert not any(event["event"] == "identity-acquired" for event in events())
+    return {"scenario": "offline", "candidate": accepted, "rollback": rollback_gate,
+            "missed_secret_and_network_checks_held": True, "duplicate_gate_reused_revision": True}
+
+
 if __name__ == "__main__":
-    scenario = {"contract": contract, "interrupted": interrupted}[sys.argv[1]]
+    scenario = {"contract": contract, "interrupted": interrupted, "offline": offline}[sys.argv[1]]
     print(json.dumps(scenario(), indent=2))

@@ -28,7 +28,7 @@ DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 DOCKER_STATE = (
     "[{{json .Id}},{{json .Config.Image}},{{json .Image}},{{json .State.Status}},"
     '{{json .HostConfig.RestartPolicy.Name}},{{json (index .Config.Labels "braveheart.revision")}},'
-    '{{json (index .Config.Labels "braveheart.attempt")}}]'
+    '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}}]'
 )
 
 
@@ -66,7 +66,7 @@ def actual():
         raise Hold("container name is ambiguous")
     raw = docker("container", "inspect", "--format", DOCKER_STATE, ids[0], timeout=5)
     return dict(zip(
-        ("id", "image", "image_id", "status", "restart", "revision", "attempt"),
+        ("id", "image", "image_id", "status", "restart", "revision", "attempt", "network_mode"),
         json.loads(raw),
     ))
 
@@ -185,6 +185,11 @@ class Host:
         self.drain_seconds = int(config["DRAIN_SECONDS"])
         self.health_seconds = int(config["HEALTH_SECONDS"])
         self.ready_marker = config["HEALTH_LOG_PATTERN"]
+        self.container_env = dict(shlex_pair(entry) for entry in config.get("CONTAINER_ENV", "").split())
+        lichess_enabled = self.container_env.get("LICHESS_ENABLED", "true")
+        if lichess_enabled not in ("true", "false"):
+            raise Hold("LICHESS_ENABLED must be true or false")
+        self.offline = lichess_enabled == "false"
         if not (
             ECR.fullmatch(self.repository) and LABEL.fullmatch(self.bot)
             and config["RECORDS_BUCKET"] and config["RECORDS_CONTAINER_PATH"].startswith("/")
@@ -204,9 +209,34 @@ class Host:
         current = self.journal.current()
         if self.journal.pending():
             return observation("uncertain")
-        if current and matches(actual(), current | {"status": "running"}):
+        if current and self.running(current):
             return observation("ready", current)
         return observation("uncertain")
+
+    def running(self, wanted):
+        expected = wanted | {"status": "running"}
+        if self.offline:
+            expected["network_mode"] = "none"
+        return matches(actual(), expected)
+
+    def offline_smoke(self, attempt, image):
+        self.validate_image(image)
+        if not self.offline:
+            raise Hold("offline smoke requires Lichess to be disabled")
+        current = self.journal.current()
+        if (self.journal.pending() or not current or current["attempt"] != attempt
+                or current["image"] != image or not self.running(current)):
+            raise Hold("the enrolled offline revision is not running")
+        self.resolved_environment()
+        details = json.loads(docker("exec", current["id"], "python", "/opt/beacon_bot.py", "smoke", timeout=90))
+        if not self.running(current):
+            raise Hold("the offline revision changed while verification was running")
+        if not all(details[key] is True for key in ("uciok", "readyok", "config_valid", "secret_resolved")):
+            raise Hold("the offline image did not confirm engine, configuration and secret checks")
+        if details["self_game"]["result"] not in ("1-0", "0-1", "1/2-1/2"):
+            raise Hold("the offline self-game did not finish")
+        return {"state": "ready", "outcome": "pass", "attempt": attempt, "image": image,
+                "revision": current["revision"], "network_mode": "none", "details": details}
 
     def image_id(self, image):
         image_id = json.loads(docker("image", "inspect", "--format", "{{json .Id}}", image))
@@ -225,11 +255,12 @@ class Host:
                 raise Hold("retained predecessor does not match its running image ID")
         return self.image_id(image)
 
-    @contextlib.contextmanager
-    def environment(self):
-        env = dict(shlex_pair(entry) for entry in self.config.get("CONTAINER_ENV", "").split())
+    def resolved_environment(self):
+        env = self.container_env.copy()
         for entry in self.config["SECRET_PARAMETERS"].split():
             name, parameter = shlex_pair(entry)
+            if name == "LICHESS_ENABLED":
+                raise Hold("a runtime secret cannot override LICHESS_ENABLED")
             # JSON preserves the exact value, including any trailing whitespace.
             value = json.loads(command(
                 "aws", "ssm", "get-parameter", "--name", parameter,
@@ -240,6 +271,11 @@ class Host:
             env[name] = value
         if not self.config["SECRET_PARAMETERS"].split():
             raise Hold("missing runtime secret reference")
+        return env
+
+    @contextlib.contextmanager
+    def environment(self):
+        env = self.resolved_environment()
         with tempfile.TemporaryFile(mode="w+", dir="/run") as file:
             for name, value in env.items():
                 file.write(f"{name}={value}\n")
@@ -286,8 +322,10 @@ class Host:
             digest_dir.mkdir(parents=True, exist_ok=True)
             os.chown(digest_dir, 1000, 1000)
             try:
+                network = ("--network", "none") if self.offline else ()
                 docker(
                     "create", "--name", NAME, "--pull=never", "--restart=no",
+                    *network,
                     "--label", "braveheart.revision=" + wanted["revision"],
                     "--label", "braveheart.attempt=" + wanted["attempt"],
                     "--log-driver", "awslogs",
@@ -320,9 +358,11 @@ class Host:
             return None
         log = command("docker", "logs", "--tail", "200", ready["id"])
         lines = (log.stdout + log.stderr).decode(errors="replace").lower()
-        if f"welcome {self.bot.lower()}!" not in lines or self.ready_marker.lower() not in lines:
+        if self.ready_marker.lower() not in lines:
             return None
-        if matches(actual(), wanted | {"id": ready["id"], "status": "running"}):
+        if not self.offline and f"welcome {self.bot.lower()}!" not in lines:
+            return None
+        if self.running(wanted | {"id": ready["id"]}):
             return wanted | {"id": ready["id"]}
         return None
 
@@ -417,6 +457,9 @@ def main():
     apply.add_argument("attempt")
     apply.add_argument("expected")
     apply.add_argument("image")
+    smoke = sub.add_parser("offline-smoke")
+    smoke.add_argument("attempt")
+    smoke.add_argument("image")
     args = parser.parse_args()
     expected = getattr(args, "expected", None)
     attempt = getattr(args, "attempt", None)
@@ -445,6 +488,8 @@ def main():
                 elif args.operation == "sync-records":
                     host.ship(final=False)
                     return 0
+                elif args.operation == "offline-smoke":
+                    result = host.offline_smoke(attempt, args.image)
                 else:
                     result = host.apply(attempt, expected, args.image)
         print(json.dumps(result))
