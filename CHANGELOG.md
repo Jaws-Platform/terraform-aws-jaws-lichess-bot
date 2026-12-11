@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/compare/v0.2.0...v0.3.0) (2026-12-11)
+
+
+### Features
+
+* **container-instance:** add a governed lichess bot host adapter ([b347fa1](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/commit/b347fa1d726ff0e163c79f02ff29141fd5fe446a))
+
 ## [0.2.0](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/compare/v0.1.4...v0.2.0) (2026-11-26)
 
 
