@@ -9,9 +9,9 @@ Install Python 3.9 or later, an AWS CLI and a systemd-managed Docker Engine with
 From the reviewed source checkout, install both pinned files:
 
 ```sh
-sudo install -d -o root -g root -m 0755 /opt/braveheart-governed/v1
+sudo install -d -o root -g root -m 0755 /opt/braveheart-governed/v2
 sudo install -o root -g root -m 0644 \
-  adapter.py ../files/container-records-sync.py /opt/braveheart-governed/v1/
+  adapter.py ../files/container-records-sync.py /opt/braveheart-governed/v2/
 sudo install -d -o root -g root -m 0700 /etc/braveheart-governed
 ```
 
@@ -33,15 +33,43 @@ STOP_POLL_SECONDS='5'
 DRAIN_SECONDS='3300'
 HEALTH_SECONDS='90'
 HEALTH_LOG_PATTERN='awaiting challenges'
+CHECK_SECONDS='45'
+CHECK_FALLBACK=''
 ```
+
+`CHECK_SECONDS` and `CHECK_FALLBACK` are optional and apply to an offline stage. See [Image check](#image-check). Names that begin with `JAWS_` belong to the platform. The adapter refuses them in `CONTAINER_ENV` and `SECRET_PARAMETERS`, so host configuration cannot put a deployed image into its build fixtures.
 
 The JAWS bot image reads `LICHESS_TOKEN`. If the deployment configures `ENGINE_HASH_MB` or `ENGINE_MOVE_OVERHEAD_MS`, set those in `CONTAINER_ENV` and use the same values when measuring the image's effective engine settings. A live image must write records as UID/GID 1000 and use SIGINT to stop receiving challenges and finish active games. Live readiness requires `Welcome <BOT_NAME>!` and the configured readiness text. The helper checks the running container ID and full Docker image ID against the local receipt.
 
-For an offline stage, set `LICHESS_ENABLED=false` in `CONTAINER_ENV` and set `HEALTH_LOG_PATTERN` to the image's offline readiness marker. With the Braveheart offline image the marker is `Braveheart offline service ready`. The adapter starts that container with network mode `none`. Resolve the stage's dedicated `LICHESS_TOKEN` reference with an inert value. The offline image never starts its Lichess client. The `offline-smoke.json` command takes the exact running image and attempt, reads the required secret again, and returns structured UCI, config and self-game evidence. The command refuses a live stage, changed revision, stale attempt, different digest or connected network.
+For an offline stage, set `LICHESS_ENABLED=false` in `CONTAINER_ENV` and set `HEALTH_LOG_PATTERN` to the image's offline readiness marker. With the Braveheart offline image the marker is `Braveheart offline service ready`. The adapter starts that container with network mode `none`. Resolve the stage's dedicated `LICHESS_TOKEN` reference with an inert value. The offline image never starts its Lichess client.
 
-Use a persistent encrypted filesystem for `/var/lib/braveheart-governed`. The directory holds the attempt journal, outbox, shipped pairs and the original PGNs. Retain the attempt journal with its receipts across host recovery. A systemd timer can run `/usr/bin/python3 /opt/braveheart-governed/v1/adapter.py sync-records` for the usual periodic upload. Each service change uses the final flush before releasing the old container name. The existing V1 timer calls a different entry point and should stay off this dedicated host.
+Use a persistent encrypted filesystem for `/var/lib/braveheart-governed`. The directory holds the attempt journal, outbox, shipped pairs and the original PGNs. Retain the attempt journal with its receipts across host recovery. A systemd timer can run `/usr/bin/python3 /opt/braveheart-governed/v2/adapter.py sync-records` for the usual periodic upload. Each service change uses the final flush before releasing the old container name. The existing V1 timer calls a different entry point and should stay off this dedicated host.
 
 The released Worker requires a stable predecessor on its first deployment. With an empty dedicated host and the selected seed image ready to pull, a host owner seeds it with `adapter.py initialize <attempt> <image@sha256:digest>` using the installed Python entry point above. Verify the stage's readiness and capture the resulting revision. Only the host owner can use this local initialization path.
+
+## Image check
+
+On an offline stage the adapter runs the check that the image names in its `io.github.jaws-platform.check.v1` label. It knows nothing about the workload. The [image check specification](https://github.com/Jaws-Platform/contract/blob/v0.19.0/docs/image-check.md) defines the label, the limits and the result, and `fixture/labels.json` is a copy of its label vectors.
+
+The `offline-smoke.json` command takes the exact running image and attempt and reads the required secret again. It then executes the image's command in the running container with `JAWS_CHECK=stage`, as the container's own user. Exit code 0 passes. The command refuses a live stage, changed revision, stale attempt, different digest or connected network.
+
+- **Report.** The command prints one JSON line with `state`, `outcome`, `attempt`, `image`, `revision`, `network_mode`, `details` and `check`. `outcome` is `pass` only when the check passed. Otherwise it is `fail`, and the command exits with a failure after printing the report. `check` is the stage form of the specification's result, with `command_source` set to `label` or `host_fallback`.
+- **Output.** The adapter reads at most 6,144 bytes of standard output and discards the rest. One JSON object is kept as `details`, as written, while the report stays within 7,680 bytes. Otherwise `details` is null and `check.details_sha256` covers the bytes that were read. Output never changes the verdict. Standard error is not read.
+- **Time limit.** `CHECK_SECONDS` is 45 by default. The adapter accepts 45 to 55, because the Worker waits 65 seconds for the whole command. On a timeout it reports `timeout` and kills the check's process group. It finds that process through the Docker Engine API at `/var/run/docker.sock` and signals it only when Docker lists it in the container. If the check is still running after that, the command holds without a report.
+- **Before a deploy.** On an offline stage, Apply reads the candidate's label after the pull. A missing or malformed label fails the attempt while the predecessor keeps running. A live stage reads no label and runs no check.
+- **Repeats.** The Worker runs the command again on a retry and before the next deploy, so a check must be repeatable.
+
+An image released before it had a label can use a command from the host. `CHECK_FALLBACK` is a JSON object from the digest in the image reference to a value written as a label value:
+
+```sh
+CHECK_FALLBACK='{"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef":"[\"python\",\"/opt/beacon_bot.py\",\"smoke\"]"}'
+```
+
+The adapter uses an entry only when the image has no label. A label that is present but malformed always fails. List every unlabeled image that is running or that the host may be rolled back to. An invalid list holds every operation, so run Observe after editing it. Remove an entry, or the whole value, to end the fallback.
+
+## Move from v1
+
+Version 1 ran one fixed command and checked chess fields in its output. Install version 2 at its own path beside version 1, and register new versions of all three documents. Both versions share the journal, the records and `config.env`, and version 1 ignores the new settings. Before the first check under version 2, write `CHECK_FALLBACK` for the unlabeled images. Keep the version 1 files and document versions until no binding or pending attempt uses them, because a rollback of the Worker needs them. A live stage gains nothing from version 2 and can stay on version 1.
 
 ## Pin the SSM bindings
 
@@ -63,10 +91,10 @@ For an intentional rollback from a healthy successor, submit a new attempt with 
 
 ## Disposable Linux rehearsal
 
-From the repository root, run the scenarios with a local Linux fixture image. It executes the reviewed document shell, checksum check, helper and V1 records code. The Docker API, AWS and systemd dispatch are simulated. Live stand-ins compete for one identity lock, respond to SIGINT and write the last PGN on exit. The offline stand-in exercises the network and secret safeguards and never acquires that identity.
+From the repository root, run the scenarios with a local Linux fixture image. It executes the reviewed document shell, checksum check, helper and V1 records code. The Docker API, AWS and systemd dispatch are simulated. Live stand-ins compete for one identity lock, respond to SIGINT and write the last PGN on exit. The offline stand-in exercises the network and secret safeguards and never acquires that identity. The `check` scenario runs each check as a real process through a stand-in for the Docker Engine API. It covers the label and the host fallback, images that Apply refuses before the drain, a failed check, output at and past the limit, and a check that outlives its time limit. That last case waits the full 45 seconds.
 
 ```sh
-for scenario in contract interrupted offline; do
+for scenario in contract interrupted offline check; do
   docker run --rm --init --network none --pull never \
     --mount "type=bind,source=$PWD/modules/container-instance,target=/source,readonly" \
     python:3.12-slim /bin/sh /source/governed/fixture/run.sh "$scenario"

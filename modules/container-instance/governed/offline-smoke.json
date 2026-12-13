@@ -1,6 +1,6 @@
 {
   "schemaVersion": "2.2",
-  "description": "Braveheart governed host v1: verify the offline revision",
+  "description": "Braveheart governed host v2: verify the offline revision",
   "parameters": {
     "Attempt": {
       "type": "String",
@@ -27,9 +27,9 @@
         "timeoutSeconds": "120",
         "runCommand": [
           "set -eu",
-          "cd /opt/braveheart-governed/v1",
-          "printf '%s\\n' '90a6e26bb78308d7141964f1f51aa233f6f0c814c7d823221ba4f25408fdc20e  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
-          "exec /usr/bin/python3 /opt/braveheart-governed/v1/adapter.py offline-smoke \"${SSM_Attempt:?Attempt required}\" \"${SSM_Image:?Image required}\""
+          "cd /opt/braveheart-governed/v2",
+          "printf '%s\\n' '9cf8dfea6d6fe2dd0f1aecee6ccd7d91f8a083e63ee39e25f327b15326188687  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
+          "exec /usr/bin/python3 /opt/braveheart-governed/v2/adapter.py offline-smoke \"${SSM_Attempt:?Attempt required}\" \"${SSM_Image:?Image required}\""
         ]
       }
     }
