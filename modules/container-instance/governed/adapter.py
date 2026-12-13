@@ -5,15 +5,19 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
 import runpy
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 
@@ -30,6 +34,12 @@ DOCKER_STATE = (
     '{{json .HostConfig.RestartPolicy.Name}},{{json (index .Config.Labels "braveheart.revision")}},'
     '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}}]'
 )
+# The image check. Contract docs/image-check.md specifies the label, the limits and the result.
+CHECK_LABEL = "io.github.jaws-platform.check.v1"
+CHECK_SECONDS = (45, 55)  # The Worker waits 65 seconds for the whole command.
+OUTPUT_LIMIT = 6144
+REPORT_LIMIT = 7680
+DOCKER_SOCKET = "/var/run/docker.sock"
 
 
 class Hold(Exception):
@@ -56,6 +66,235 @@ def command(*args, timeout=10, data=None):
 
 def docker(*args, **kwargs):
     return command("docker", *args, **kwargs).stdout.decode().strip()
+
+
+def checksum(data):
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def parse_label(value):
+    """Return the exec-form command in a check label value, or raise ValueError."""
+    if len(value.encode(errors="surrogatepass")) > 512:
+        raise ValueError("longer than 512 bytes")
+    try:
+        argv = json.loads(value)
+    except RecursionError:
+        raise ValueError("nested too deeply") from None
+    if type(argv) is not list or not 1 <= len(argv) <= 16:
+        raise ValueError("expected an array of 1 to 16 strings")
+    if not all(type(arg) is str and arg and all(" " <= c <= "~" for c in arg) for arg in argv):
+        raise ValueError("expected nonempty strings of printable ASCII")
+    return argv
+
+
+def check_fallback(raw):
+    """Read the host's commands for images that were released before they had a label."""
+    try:
+        entries = json.loads(raw or "{}")
+        if type(entries) is not dict or not all(
+            DIGEST.fullmatch(digest) and type(value) is str and parse_label(value)
+            for digest, value in entries.items()
+        ):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise Hold("CHECK_FALLBACK must map image digests to check label values") from None
+    return entries
+
+
+def compact_object(output):
+    """Return output as one compact JSON object, or None. Strings and numbers keep their bytes."""
+    def refuse(_constant):
+        raise ValueError
+    try:
+        text = output.decode().strip()
+        # Leaving numbers as text avoids float overflow and Python's integer digit limit.
+        if type(json.loads(text, parse_float=str, parse_int=str, parse_constant=refuse)) is not dict:
+            return None
+    except (ValueError, RecursionError):
+        return None
+    kept, quoted, escaped = [], False, False
+    for char in text:
+        if quoted:
+            kept.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                quoted = False
+        elif char == '"':
+            quoted = True
+            kept.append(char)
+        elif char not in " \t\r\n":
+            kept.append(char)
+    return "".join(kept)
+
+
+def smoke_report(facts, check, output, lost):
+    """Write the report on one line. Project output is kept only while the report stays small."""
+    def encode(value):
+        return json.dumps(value, separators=(",", ":"))
+    details = None if output is None or lost else compact_object(output)
+    for kept in (details, None):
+        report = f'{encode(facts)[:-1]},"details":{kept or "null"},"check":{encode(check)}}}'
+        if kept is None or len(report.encode()) + 1 <= REPORT_LIMIT:
+            return report
+
+
+class Engine(http.client.HTTPConnection):
+    """The local Docker Engine API. Unlike the CLI, it names the process of an exec."""
+
+    def __init__(self):
+        super().__init__("docker", timeout=10)
+
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(DOCKER_SOCKET)
+
+
+def engine_path(*parts):
+    return "/" + "/".join(urllib.parse.quote(part, safe="") for part in parts)
+
+
+def engine(method, *parts, body=None, status=200):
+    connection = Engine()
+    try:
+        connection.request(method, engine_path(*parts), None if body is None else json.dumps(body),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != status:
+            raise Hold(f"Docker {method} {parts[-1]} returned HTTP {response.status}")
+        reply = json.loads(response.read())
+        if type(reply) is not dict:
+            raise ValueError
+        return reply
+    except (OSError, ValueError, http.client.HTTPException) as exc:
+        raise Hold(f"Docker {method} {parts[-1]} failed ({type(exc).__name__})") from None
+    finally:
+        connection.close()
+
+
+def attach(check):
+    """Start an exec. Return the socket that carries its output and any bytes already read."""
+    body = b'{"Detach":false,"Tty":false}'
+    # Asking for an upgrade makes Docker hand over the connection. Without it, a
+    # daemon may send the output with a chunked transfer encoding and keep the connection open.
+    request = (f"POST {engine_path('exec', check, 'start')} HTTP/1.1\r\nHost: docker\r\n"
+               "Connection: Upgrade\r\nUpgrade: tcp\r\n"
+               f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n").encode() + body
+    stream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        stream.settimeout(10)
+        stream.connect(DOCKER_SOCKET)
+        stream.sendall(request)
+        reply = b""
+        while b"\r\n\r\n" not in reply:
+            more = stream.recv(4096)
+            if not more or len(reply) > 16384:
+                raise Hold("Docker did not attach to the check")
+            reply += more
+        head, _, rest = reply.partition(b"\r\n\r\n")
+        # The frames follow these headers unencoded, until Docker closes the connection.
+        if not re.match(rb"HTTP/1\.[01] (101|200) ", head) or b"transfer-encoding" in head.lower():
+            raise Hold("Docker did not attach to the check")
+        return stream, rest
+    except OSError as exc:
+        stream.close()
+        raise Hold(f"Docker POST start failed ({type(exc).__name__})") from None
+    except BaseException:
+        stream.close()
+        raise
+
+
+class StandardOutput:
+    """The first OUTPUT_LIMIT bytes of standard output in Docker's framed stream."""
+
+    def __init__(self):
+        self.kept, self.lost = bytearray(), False
+        self.header, self.kind, self.left = b"", 0, 0
+
+    def feed(self, chunk):
+        while chunk:
+            if not self.left:
+                # A frame starts with a stream number, three zero bytes and a length.
+                need = 8 - len(self.header)
+                self.header, chunk = self.header + chunk[:need], chunk[need:]
+                if len(self.header) == 8:
+                    self.kind, self.left = self.header[0], int.from_bytes(self.header[4:], "big")
+                    self.header = b""
+                continue
+            part, chunk = chunk[:self.left], chunk[self.left:]
+            self.left -= len(part)
+            if self.kind == 1:
+                room = OUTPUT_LIMIT - len(self.kept)
+                self.kept += part[:room]
+                self.lost = self.lost or len(part) > room
+
+
+def run_check(container, argv, budget):
+    """Run a check in the container.
+
+    Returns the failure reason or None, the exit code, the duration in
+    milliseconds, the first OUTPUT_LIMIT bytes of standard output and whether
+    any output was lost.
+    """
+    check = engine("POST", "containers", container, "exec", status=201, body={
+        "AttachStdin": False, "AttachStdout": True, "AttachStderr": False, "Tty": False,
+        "Env": ["JAWS_CHECK=stage"], "Cmd": argv,
+    }).get("Id")
+    if type(check) is not str or not check:
+        raise Hold("Docker did not name the check")
+    began = time.monotonic()
+    deadline = began + budget
+    stream, chunk = attach(check)
+    output = StandardOutput()
+    try:
+        while True:
+            output.feed(chunk)
+            stream.settimeout(max(deadline - time.monotonic(), 0.001))
+            chunk = stream.recv(65536)
+            if not chunk:
+                break
+    except socket.timeout:
+        pass
+    except OSError:
+        output.lost = True  # The exit code is still the verdict.
+    finally:
+        stream.close()
+    while True:
+        state = engine("GET", "exec", check, "json")
+        elapsed = int((time.monotonic() - began) * 1000)
+        code = state.get("ExitCode")
+        if state.get("Running") is False and type(code) is int:
+            return ("exit_nonzero" if code else None), code, elapsed, bytes(output.kept), output.lost
+        if time.monotonic() >= deadline:
+            if state.get("Running") is not True:
+                raise Hold("Docker did not report how the check ended")
+            end_check(container, check, state.get("Pid"))
+            return "timeout", None, elapsed, bytes(output.kept), output.lost
+        time.sleep(0.05)
+
+
+def end_check(container, check, pid):
+    """End a check that outlived its time limit: its whole process group, as this host sees it."""
+    listed = engine("GET", "containers", container, "top")
+    try:
+        column = listed["Titles"].index("PID")
+        inside = type(pid) is int and pid > 1 and str(pid) in [row[column] for row in listed["Processes"]]
+    except (KeyError, ValueError, TypeError, IndexError):
+        raise Hold("Docker did not list the container's processes") from None
+    if inside:
+        try:
+            # Docker starts an exec as the leader of its own session, so the group is the check.
+            (os.killpg if os.getpgid(pid) == pid else os.kill)(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    for _ in range(40):
+        if engine("GET", "exec", check, "json").get("Running") is False:
+            return
+        time.sleep(0.05)
+    raise Hold("the check is still running after its time limit")
 
 
 def actual():
@@ -190,12 +429,20 @@ class Host:
         if lichess_enabled not in ("true", "false"):
             raise Hold("LICHESS_ENABLED must be true or false")
         self.offline = lichess_enabled == "false"
+        names = list(self.container_env)
+        names += [shlex_pair(entry)[0] for entry in config.get("SECRET_PARAMETERS", "").split()]
+        if any(name.startswith("JAWS_") for name in names):
+            # JAWS_CHECK=build would put a deployed image into its build fixtures.
+            raise Hold("container variables beginning JAWS_ belong to the platform")
+        self.check_seconds = int(config.get("CHECK_SECONDS", CHECK_SECONDS[0]))
+        self.fallback = check_fallback(config.get("CHECK_FALLBACK", ""))
         if not (
             ECR.fullmatch(self.repository) and LABEL.fullmatch(self.bot)
             and config["RECORDS_BUCKET"] and config["RECORDS_CONTAINER_PATH"].startswith("/")
             and re.fullmatch(r"i-(?:[0-9a-f]{8}|[0-9a-f]{17})", config["INSTANCE_ID"])
             and self.stop_signal == "SIGINT" and self.ready_marker
             and self.poll_seconds > 0 and self.drain_seconds > 0 and self.health_seconds > 0
+            and CHECK_SECONDS[0] <= self.check_seconds <= CHECK_SECONDS[1]
         ):
             raise Hold("invalid dedicated host configuration")
         os.environ["AWS_REGION"] = os.environ["AWS_DEFAULT_REGION"] = config["AWS_REGION"]
@@ -228,15 +475,42 @@ class Host:
                 or current["image"] != image or not self.running(current)):
             raise Hold("the enrolled offline revision is not running")
         self.resolved_environment()
-        details = json.loads(docker("exec", current["id"], "python", "/opt/beacon_bot.py", "smoke", timeout=90))
-        if not self.running(current):
-            raise Hold("the offline revision changed while verification was running")
-        if not all(details[key] is True for key in ("uciok", "readyok", "config_valid", "secret_resolved")):
-            raise Hold("the offline image did not confirm engine, configuration and secret checks")
-        if details["self_game"]["result"] not in ("1-0", "0-1", "1/2-1/2"):
-            raise Hold("the offline self-game did not finish")
-        return {"state": "ready", "outcome": "pass", "attempt": attempt, "image": image,
-                "revision": current["revision"], "network_mode": "none", "details": details}
+        check, argv = self.check_command(image, current["image_id"])
+        output, lost = None, False
+        if argv:
+            reason, code, elapsed, output, lost = run_check(current["id"], argv, self.check_seconds)
+            if not self.running(current):
+                raise Hold("the offline revision changed while verification was running")
+            check.update(outcome="failed" if reason else "passed", reason=reason, exit_code=code,
+                         duration_ms=elapsed, details_sha256=checksum(output))
+        passed = check["outcome"] == "passed"
+        # "pass" is the word the Worker waits for. The check's own outcome is in the check member.
+        facts = {"state": "ready", "outcome": "pass" if passed else "fail", "attempt": attempt, "image": image,
+                 "revision": current["revision"], "network_mode": "none"}
+        return smoke_report(facts, check, output, lost), passed
+
+    def check_command(self, image, image_id):
+        """Find an image's check: its label, or else the host's entry for that digest."""
+        labels = json.loads(docker("image", "inspect", "--format", "{{json .Config.Labels}}", image_id)) or {}
+        check = {"schema": "jaws.check-result/1", "context": "stage", "label": CHECK_LABEL,
+                 "command_source": None, "argv_sha256": None, "outcome": "failed", "reason": "missing_label",
+                 "exit_code": None, "duration_ms": None, "details_sha256": None}
+        value = labels.get(CHECK_LABEL)
+        if value is not None:
+            check["command_source"] = "label"
+        else:
+            value = self.fallback.get(image.partition("@")[2])
+            if value is None:
+                return check, None
+            check.update(command_source="host_fallback", label=None)
+        check["argv_sha256"] = checksum(str(value).encode(errors="surrogatepass"))
+        try:
+            argv = parse_label(value)
+        except (ValueError, TypeError, AttributeError):
+            check["reason"] = "malformed_label"
+            return check, None
+        check["reason"] = None
+        return check, argv
 
     def image_id(self, image):
         image_id = json.loads(docker("image", "inspect", "--format", "{{json .Id}}", image))
@@ -401,6 +675,11 @@ class Host:
             if phase == "prepare":
                 try:
                     image_id = self.pull(image, previous)
+                    if self.offline:
+                        # An image that cannot be checked must not replace one that can.
+                        check, argv = self.check_command(image, image_id)
+                        if not argv:
+                            raise Hold(f"the image names no usable check ({check['reason']})")
                 except Hold as exc:
                     print(f"braveheart-governed: {exc}", file=sys.stderr)
                     return journal.finish(attempt, "failed", previous)
@@ -489,7 +768,9 @@ def main():
                     host.ship(final=False)
                     return 0
                 elif args.operation == "offline-smoke":
-                    result = host.offline_smoke(attempt, args.image)
+                    report, passed = host.offline_smoke(attempt, args.image)
+                    sys.stdout.buffer.write(report.encode() + b"\n")
+                    return 0 if passed else 1
                 else:
                     result = host.apply(attempt, expected, args.image)
         print(json.dumps(result))

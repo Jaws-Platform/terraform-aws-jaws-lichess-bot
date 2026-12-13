@@ -1,0 +1,167 @@
+{
+  "accept": [
+    {
+      "name": "program only",
+      "label": "[\"/app/check\"]",
+      "argv": [
+        "/app/check"
+      ],
+      "argv_sha256": "sha256:a84c957a47e9ba171c3f9c10acc9616a6633b67ee90e0619bce8c99261c1c671"
+    },
+    {
+      "name": "arguments",
+      "label": "[\"python\",\"/app/check.py\",\"--offline\"]",
+      "argv": [
+        "python",
+        "/app/check.py",
+        "--offline"
+      ],
+      "argv_sha256": "sha256:0bf548123a46b70cfc92485248c78743cb71a9cad141720dcf285b143a55c9c3"
+    },
+    {
+      "name": "whitespace around the array",
+      "label": " [ \"/app/check\" ] ",
+      "argv": [
+        "/app/check"
+      ],
+      "argv_sha256": "sha256:a25151a690fe43736e3aa5561cefcefe76da7e6d0c4e26b613b08416f46833d4"
+    },
+    {
+      "name": "repeated argument",
+      "label": "[\"/app/check\",\"-v\",\"-v\"]",
+      "argv": [
+        "/app/check",
+        "-v",
+        "-v"
+      ],
+      "argv_sha256": "sha256:e940d155d7bb5d5762d6f1159f866c3e2e975dfa172dccd121571602890802fb"
+    },
+    {
+      "name": "argument with spaces and quotes",
+      "label": "[\"/bin/sh\",\"-c\",\"echo \\\"ready\\\"\"]",
+      "argv": [
+        "/bin/sh",
+        "-c",
+        "echo \"ready\""
+      ],
+      "argv_sha256": "sha256:1d3ec8f7b44742ec3c12da7e5dc921fc0b28a7e04bb09c9696ebfcbe23cdeb34"
+    },
+    {
+      "name": "escaped printable character",
+      "label": "[\"\\u002fapp/check\"]",
+      "argv": [
+        "/app/check"
+      ],
+      "argv_sha256": "sha256:34ab6a187dbc189031faf4369c51798249e4ed23557fdd083cf63262720d79fa"
+    },
+    {
+      "name": "sixteen elements",
+      "label": "[\"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\"]",
+      "argv": [
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a",
+        "a"
+      ],
+      "argv_sha256": "sha256:acfa257fed7ff0f9466cab375d94a093552ee9db9e86e840bbdd7bdb85548121"
+    },
+    {
+      "name": "512 bytes",
+      "label": "[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]",
+      "argv": [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      ],
+      "argv_sha256": "sha256:44c8310cd3c3186aabe596e382cbbb199070b1092ea146460edf4f65f09169fe"
+    }
+  ],
+  "reject": [
+    {
+      "name": "empty value",
+      "label": ""
+    },
+    {
+      "name": "shell form",
+      "label": "/app/check --offline"
+    },
+    {
+      "name": "a string",
+      "label": "\"/app/check\""
+    },
+    {
+      "name": "an object",
+      "label": "{\"command\":[\"/app/check\"]}"
+    },
+    {
+      "name": "null",
+      "label": "null"
+    },
+    {
+      "name": "empty array",
+      "label": "[]"
+    },
+    {
+      "name": "empty program",
+      "label": "[\"\"]"
+    },
+    {
+      "name": "empty argument",
+      "label": "[\"/app/check\",\"\"]"
+    },
+    {
+      "name": "a number",
+      "label": "[\"/app/check\",1]"
+    },
+    {
+      "name": "nested array",
+      "label": "[[\"/app/check\"]]"
+    },
+    {
+      "name": "seventeen elements",
+      "label": "[\"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\", \"a\"]"
+    },
+    {
+      "name": "513 bytes",
+      "label": "[\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"]"
+    },
+    {
+      "name": "escaped newline",
+      "label": "[\"/app/check\",\"a\\nb\"]"
+    },
+    {
+      "name": "escaped delete",
+      "label": "[\"/app/check\",\"\\u007f\"]"
+    },
+    {
+      "name": "escaped NUL",
+      "label": "[\"/app/check\",\"\\u0000\"]"
+    },
+    {
+      "name": "non-ASCII character",
+      "label": "[\"/app/check\",\"caf\u00e9\"]"
+    },
+    {
+      "name": "unpaired surrogate",
+      "label": "[\"/app/check\",\"\\ud800\"]"
+    },
+    {
+      "name": "trailing data",
+      "label": "[\"/app/check\"] x"
+    },
+    {
+      "name": "trailing comma",
+      "label": "[\"/app/check\",]"
+    }
+  ]
+}

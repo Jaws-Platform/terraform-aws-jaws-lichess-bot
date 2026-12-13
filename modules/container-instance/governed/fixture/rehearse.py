@@ -11,11 +11,12 @@ import sys
 import time
 from pathlib import Path
 
-from backend import CONTAINER, REPO, ROOT, live
+from backend import CHECK_LABEL, CONTAINER, FALLBACK_VALUE, LABEL_VALUE, REPO, ROOT, live
 
-HOME = Path("/opt/braveheart-governed/v1")
+HOME = Path("/opt/braveheart-governed/v2")
 JOURNAL = Path("/var/lib/braveheart-governed/journal.sqlite3")
-BASELINE, CANDIDATE, UNHEALTHY, CANNOT_START = (f"{REPO}@sha256:{digit * 64}" for digit in "abcd")
+BASELINE, CANDIDATE, UNHEALTHY, CANNOT_START, MALFORMED, UNLISTED = (
+    f"{REPO}@sha256:{digit * 64}" for digit in "abcdef")
 
 
 def attempt(name):
@@ -35,10 +36,38 @@ def doc(operation, **inputs):
                             stderr=subprocess.PIPE, text=True)
 
 
-def result(proc, code=0):
-    stdout, stderr = proc.communicate(timeout=15)
+def output(proc, code=0, timeout=15):
+    stdout, stderr = proc.communicate(timeout=timeout)
     assert proc.returncode == code, (proc.returncode, stdout, stderr)
+    return stdout
+
+
+def result(proc, code=0):
+    stdout = output(proc, code)
     return json.loads(stdout) if stdout else None
+
+
+def sha(text):
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+def smoke(name, image, code=0, timeout=15):
+    """Run the pinned smoke document. Return its report and the bytes the Worker would hash."""
+    raw = output(doc("offline-smoke", Attempt=attempt(name), Image=image), code, timeout)
+    return (json.loads(raw) if raw else None), raw
+
+
+def worker_accepts(raw, name, image, revision, chess=True):
+    """Apply the checks of Worker v0.8.0, which still reads the chess members of details."""
+    report = json.loads(raw)
+    assert len(raw.encode()) <= 8192 and raw.endswith("\n") and raw.count("\n") == 1
+    assert (report["state"], report["outcome"], report["network_mode"]) == ("ready", "pass", "none")
+    assert (report["attempt"], report["image"], report["revision"]) == (attempt(name), image, revision)
+    if chess:
+        details = report["details"]
+        assert all(details[key] is True for key in ("uciok", "readyok", "config_valid", "secret_resolved"))
+        assert details["self_game"]["moves"] >= 2 and details["self_game"]["result"] == "1-0"
+    return report
 
 
 def observe(name="watch"):
@@ -139,6 +168,8 @@ def contract():
     assert result(apply("stale", seed, UNHEALTHY), 1)["state"] == "rejected"
     assert result(apply("stale", deployed, UNHEALTHY), 1) is None
     assert events() == snapshot
+    # A live stage refuses the check, and reads no label when it deploys.
+    assert smoke("deploy", CANDIDATE, 1) == (None, "") and events() == snapshot
 
     running = CONTAINER.read_text()
     CONTAINER.write_text(json.dumps(json.loads(running) | {"image": UNHEALTHY}))
@@ -214,35 +245,120 @@ def offline():
     deployed = result(apply("offline-candidate", seed, CANDIDATE))
     assert deployed == observe("offline-candidate")
 
-    def smoke(name="offline-candidate", image=CANDIDATE):
-        return doc("offline-smoke", Attempt=attempt(name), Image=image)
-
-    accepted = result(smoke())
-    assert accepted["outcome"] == "pass" and accepted["revision"] == deployed["revision"]
-    assert accepted["network_mode"] == "none" and result(smoke()) == accepted
-    assert result(smoke("stale"), 1) is None
-    assert result(smoke(image=BASELINE), 1) is None
+    accepted, raw = smoke("offline-candidate", CANDIDATE)
+    worker_accepts(raw, "offline-candidate", CANDIDATE, deployed["revision"])
+    assert accepted["check"]["command_source"] == "label" and accepted["check"]["outcome"] == "passed"
+    again, _ = smoke("offline-candidate", CANDIDATE)
+    again["check"]["duration_ms"] = accepted["check"]["duration_ms"]
+    assert again == accepted
+    assert smoke("stale", CANDIDATE, 1) == (None, "")
+    assert smoke("offline-candidate", BASELINE, 1) == (None, "")
 
     missing = ROOT / "missing-secret"
     missing.touch()
-    assert result(smoke(), 1) is None
+    assert smoke("offline-candidate", CANDIDATE, 1) == (None, "")
     missing.unlink()
 
     running = CONTAINER.read_text()
     CONTAINER.write_text(json.dumps(json.loads(running) | {"network_mode": "default"}))
     assert observe("network-drift")["state"] == "uncertain"
-    assert result(smoke(), 1) is None
+    assert smoke("offline-candidate", CANDIDATE, 1) == (None, "")
     CONTAINER.write_text(running)
 
     restored = result(apply("offline-rollback", deployed, BASELINE))
     assert restored == observe("offline-rollback") and restored["image"] == BASELINE
-    rollback_gate = result(smoke("offline-rollback", BASELINE))
-    assert rollback_gate["outcome"] == "pass" and rollback_gate["revision"] == restored["revision"]
+    rollback_gate, raw = smoke("offline-rollback", BASELINE)
+    worker_accepts(raw, "offline-rollback", BASELINE, restored["revision"])
+    assert rollback_gate["check"]["command_source"] == "host_fallback"
     assert not any(event["event"] == "identity-acquired" for event in events())
     return {"scenario": "offline", "candidate": accepted, "rollback": rollback_gate,
             "missed_secret_and_network_checks_held": True, "duplicate_gate_reused_revision": True}
 
 
+def check():
+    seed = bootstrap()
+    mode = ROOT / "check-mode"
+
+    # The seed has no label. The host's list supplies its command.
+    legacy, raw = smoke("seed", BASELINE)
+    worker_accepts(raw, "seed", BASELINE, seed["revision"])
+    assert legacy["check"] | {"duration_ms": 0, "details_sha256": ""} == {
+        "schema": "jaws.check-result/1", "context": "stage", "label": None, "command_source": "host_fallback",
+        "argv_sha256": sha(FALLBACK_VALUE), "outcome": "passed", "reason": None, "exit_code": 0,
+        "duration_ms": 0, "details_sha256": ""}
+
+    # Without that entry the running image has no check. The command reports it and fails.
+    config = Path("/etc/braveheart-governed/config.env")
+    listed = config.read_text()
+    config.write_text("".join(line for line in listed.splitlines(True) if not line.startswith("CHECK_FALLBACK=")))
+    unlisted, _ = smoke("seed", BASELINE, 1)
+    config.write_text(listed)
+    assert (unlisted["outcome"], unlisted["details"]) == ("fail", None)
+    assert unlisted["check"] == legacy["check"] | {
+        "label": CHECK_LABEL, "command_source": None, "argv_sha256": None, "outcome": "failed",
+        "reason": "missing_label", "exit_code": None, "duration_ms": None, "details_sha256": None}
+
+    # An image with no usable check fails in Apply, before anything stops the predecessor.
+    predecessor = CONTAINER.read_text()
+    refused = {}
+    for name, image in (("malformed", MALFORMED), ("unlisted", UNLISTED)):
+        refused[name] = result(apply(name, seed, image), 1)
+        assert refused[name] == seed | {"state": "failed"}
+        assert result(apply(name, seed, image), 1) == refused[name]
+        assert observe(name) == seed and CONTAINER.read_text() == predecessor
+    assert [event["event"] for event in events()].count("created") == 1
+
+    deployed = result(apply("candidate", seed, CANDIDATE))
+    passed, raw = smoke("candidate", CANDIDATE)
+    worker_accepts(raw, "candidate", CANDIDATE, deployed["revision"])
+    assert list(passed) == ["state", "outcome", "attempt", "image", "revision", "network_mode", "details", "check"]
+    assert passed["check"]["label"] == CHECK_LABEL and passed["check"]["command_source"] == "label"
+    assert passed["check"]["argv_sha256"] == sha(LABEL_VALUE) and passed["check"]["exit_code"] == 0
+    assert passed["check"]["details_sha256"] == sha(json.dumps(passed["details"], separators=(", ", ": ")) + "\n")
+
+    # A failed check still reports, and the command fails. Standard error stays on the host.
+    mode.write_text("fail")
+    failed, raw = smoke("candidate", CANDIDATE, 1)
+    assert (failed["state"], failed["outcome"]) == ("ready", "fail") and "did not answer" not in raw
+    assert failed["check"] | {"duration_ms": 0} == passed["check"] | {
+        "outcome": "failed", "reason": "exit_nonzero", "exit_code": 3, "duration_ms": 0}
+    assert failed["details"] == passed["details"]
+
+    # Output never decides. Near the limit it is kept as written, and past the limit only its checksum is.
+    mode.write_text("wide")
+    wide, raw = smoke("candidate", CANDIDATE)
+    worker_accepts(raw, "candidate", CANDIDATE, deployed["revision"])
+    wide_bytes = len(raw.encode())
+    assert 6144 < wide_bytes <= 7680 and len(wide["details"]["note"]) == 2900
+    mode.write_text("long")
+    long, raw = smoke("candidate", CANDIDATE)
+    worker_accepts(raw, "candidate", CANDIDATE, deployed["revision"], chess=False)
+    assert long["details"] is None and long["check"]["outcome"] == "passed" and long["check"]["details_sha256"]
+
+    # A check that outlives its time limit is ended inside the container, with its children.
+    mode.write_text("hang")
+    began = time.monotonic()
+    hung, raw = smoke("candidate", CANDIDATE, 1, timeout=70)
+    waited = time.monotonic() - began
+    assert 45 <= waited < 55 and (hung["outcome"], hung["details"]) == ("fail", None)
+    assert hung["check"] | {"duration_ms": 0} == passed["check"] | {
+        "outcome": "failed", "reason": "timeout", "exit_code": None, "duration_ms": 0,
+        "details_sha256": sha("")}
+    pids = [{"pid": int(pid)} for pid in (ROOT / "check-pids").read_text().split()]
+    assert len(pids) == 2 and not any(live(pid) for pid in pids)
+    assert observe("candidate") == deployed
+
+    # The same container can be checked again.
+    mode.write_text("pass")
+    repeated, raw = smoke("candidate", CANDIDATE)
+    worker_accepts(raw, "candidate", CANDIDATE, deployed["revision"])
+    assert repeated["details"] == passed["details"]
+    return {"scenario": "check", "host_fallback": legacy, "missing_label": unlisted, "refused_before_drain": refused,
+            "label": passed,
+            "failed": failed, "timeout": hung, "seconds_until_timeout_report": round(waited, 1),
+            "wide_report_bytes": wide_bytes, "output_past_limit_kept_details": long["details"] is not None}
+
+
 if __name__ == "__main__":
-    scenario = {"contract": contract, "interrupted": interrupted, "offline": offline}[sys.argv[1]]
+    scenario = {"contract": contract, "interrupted": interrupted, "offline": offline, "check": check}[sys.argv[1]]
     print(json.dumps(scenario(), indent=2))
