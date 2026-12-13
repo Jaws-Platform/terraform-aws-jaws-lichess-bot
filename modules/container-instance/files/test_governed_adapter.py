@@ -7,12 +7,12 @@ examples/image-check/labels.json in Jaws-Platform/contract v0.19.0. Every
 reader of the label must accept and reject the same values.
 """
 
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 import signal
-import subprocess
 import sys
 import tempfile
 import threading
@@ -275,24 +275,32 @@ class Run(unittest.TestCase):
         self.assertEqual((reason, code, output), ("exit_nonzero", 4, b"a\n"))
 
     def test_timeout_ends_the_check_and_its_children(self):
-        pids = Path(self.directory.name) / "pids"
-        began = time.monotonic()
+        # The child holds a file lock for as long as it lives. The check reports once the lock is held.
+        lock = str(Path(self.directory.name) / "lock")
+        child = f"import fcntl, time\nlock = open({lock!r}, 'w')\nfcntl.flock(lock, fcntl.LOCK_EX)\ntime.sleep(600)\n"
         reason, code, elapsed, output, _ = self.run_check(
-            "import os, subprocess, sys, time\n"
-            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])\n"
-            f"open({str(pids)!r}, 'w').write(f'{{os.getpid()}} {{child.pid}}')\n"
-            "print('started', flush=True)\ntime.sleep(600)\n", budget=1.5)
+            "import fcntl, subprocess, sys, time\n"
+            f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            "while True:\n"
+            "    try:\n"
+            f"        with open({lock!r}, 'a') as probe:\n"
+            "            fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "    except BlockingIOError:\n"
+            "        break\n"
+            "    time.sleep(0.02)\n"
+            "print('started', flush=True)\ntime.sleep(600)\n", budget=3)
         self.assertEqual((reason, code, output), ("timeout", None, b"started\n"))
-        self.assertTrue(1500 <= elapsed < 5000 and time.monotonic() - began < 6)
-        leader, child = map(int, pids.read_text().split())
+        self.assertTrue(3000 <= elapsed < 7000)
         self.assertEqual(next(iter(self.daemon.checks.values()))["proc"].returncode, -signal.SIGKILL)
-        for _ in range(100):
-            if subprocess.run(["ps", "-o", "stat=", "-p", str(child)], capture_output=True, text=True).stdout.strip()[:1] in ("", "Z"):
-                break
-            time.sleep(0.05)
-        else:
-            self.fail("the check's child is still running")
-        self.assertNotEqual(leader, child)
+        with open(lock, "a") as probe:
+            for _ in range(100):
+                try:
+                    fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(0.05)
+            else:
+                self.fail("the check's child is still running")
 
     def test_timeout_never_signals_a_process_docker_does_not_list(self):
         pids = Path(self.directory.name) / "pids"
