@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.0](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/compare/v0.3.0...v0.4.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **container-instance:** run the check an image names on an offline governed host ([#26](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/issues/26))
+
+### Features
+
+* **container-instance:** run the check an image names on an offline governed host ([#26](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/issues/26)) ([6558631](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/commit/655863109c6988e00b31466e36baf9fc30bcbd84))
+
 ## [0.3.0](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/compare/v0.2.0...v0.3.0) (2026-12-11)
 
 
