@@ -16,6 +16,11 @@
       "type": "String",
       "interpolationType": "ENV_VAR",
       "allowedPattern": "^[0-9]{12}[.]dkr[.]ecr[.][a-z0-9-]+[.]amazonaws[.]com/[a-z0-9]+([._/-][a-z0-9]+)*@sha256:[0-9a-f]{64}$"
+    },
+    "Mode": {
+      "type": "String",
+      "interpolationType": "ENV_VAR",
+      "allowedPattern": "^(deploy|restore)$"
     }
   },
   "mainSteps": [
@@ -33,8 +38,8 @@
         "runCommand": [
           "set -eu",
           "cd /opt/braveheart-governed/v3",
-          "printf '%s\\n' '9b2de0ee008ffb92655b112536613bda127fd53654110dcbcd1331f6dd0db83e  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
-          "exec /usr/bin/systemd-run --quiet --wait --collect --property=Type=exec /usr/bin/python3 /opt/braveheart-governed/v3/adapter.py apply \"${SSM_Attempt:?Attempt required}\" \"${SSM_ExpectedRevision:?ExpectedRevision required}\" \"${SSM_Image:?Image required}\""
+          "printf '%s\\n' '0cee3c6b95af0d2252b2a9d88f4bc2bd1b984846c64e80ae29dade84634d5237  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
+          "exec /usr/bin/systemd-run --quiet --wait --collect --property=Type=exec /usr/bin/python3 /opt/braveheart-governed/v3/adapter.py apply \"${SSM_Attempt:?Attempt required}\" \"${SSM_ExpectedRevision:?ExpectedRevision required}\" \"${SSM_Image:?Image required}\" \"${SSM_Mode:?Mode required}\""
         ]
       }
     }

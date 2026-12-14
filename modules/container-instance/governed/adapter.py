@@ -435,9 +435,10 @@ class Journal:
             self.db.execute("INSERT INTO plans VALUES (?, ?, ?)", (attempt, mode, stopped))
             self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'prepare', NULL, NULL)", (attempt, expected, image))
 
-    def reject(self, attempt, expected, image, current):
+    def reject(self, attempt, expected, image, mode, current):
         receipt = observation("rejected", current)
         with self.db:
+            self.db.execute("INSERT INTO plans VALUES (?, ?, 0)", (attempt, mode))
             self.db.execute(
                 "INSERT INTO attempts VALUES (?, ?, ?, 'rejected', NULL, ?)",
                 (attempt, expected, image, json.dumps(receipt)),
@@ -591,6 +592,13 @@ class Host:
                 raise Hold("retained predecessor does not match its running image ID")
         return self.image_id(image)
 
+    def retained(self, image):
+        """Find the image a restore goes back to. Only fetch it if the host no longer has it."""
+        try:
+            return self.image_id(image)
+        except CommandRejected:
+            return self.pull(image, None)
+
     def resolved_environment(self):
         env = self.container_env.copy()
         for entry in self.config["SECRET_PARAMETERS"].split():
@@ -702,13 +710,18 @@ class Host:
             return wanted | {"id": ready["id"]}
         return None
 
-    def apply(self, attempt, expected, image):
+    def apply(self, attempt, expected, image, mode="deploy"):
+        """Replace what the host runs, or what it last ran.
+
+        If a deploy's image is not ready, the host goes back to the image it was running.
+        If a restore's image is not ready, the host stops, because the image it replaced was rejected.
+        """
         self.validate_image(image)
         journal = self.journal
         previous = journal.current()
         receipt = journal.attempt(attempt)
         if receipt:
-            if (expected or "", image) != (receipt["expected"], receipt["image"]):
+            if (expected or "", image, mode) != (receipt["expected"], receipt["image"], journal.plan(attempt)[0]):
                 raise Hold("attempt already binds different inputs")
             if receipt["outcome"] is not None:
                 return json.loads(receipt["outcome"])
@@ -724,9 +737,9 @@ class Host:
                 if state not in ("ready", "stopped"):
                     raise Hold("the running predecessor cannot be verified")
                 if expected != previous["revision"]:
-                    return journal.reject(attempt, expected, image, previous)
-            journal.claim(attempt, expected or "", image, stopped=state == "stopped")
-        _, stopped = journal.plan(attempt)
+                    return journal.reject(attempt, expected, image, mode, previous)
+            journal.claim(attempt, expected or "", image, mode, stopped=state == "stopped")
+        stopped = journal.plan(attempt)[1]
 
         with contextlib.ExitStack() as stack:
             try:
@@ -740,9 +753,12 @@ class Host:
             phase = journal.attempt(attempt)["phase"]
             if phase == "prepare":
                 try:
-                    # A host that was stopped is not rolled back, so it needs no predecessor image.
-                    image_id = self.pull(image, None if stopped else previous)
-                    if self.offline:
+                    if mode == "restore":
+                        image_id = self.retained(image)
+                    else:
+                        # A host that was stopped is not rolled back, so it needs no predecessor image.
+                        image_id = self.pull(image, None if stopped else previous)
+                    if self.offline and mode == "deploy":
                         # An image that cannot be checked must not replace one that can.
                         check, argv = self.check_command(image, image_id)
                         if not argv:
@@ -768,8 +784,9 @@ class Host:
                 self.drain(attempt, "drain-candidate", candidate)
                 if previous is None:
                     return journal.finish(attempt, "failed", None)
-                if stopped:
-                    return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, previous))
+                if stopped or mode == "restore":
+                    good = candidate if mode == "restore" else previous
+                    return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, good))
                 candidate = {key: previous[key] for key in ("image", "image_id")}
                 candidate.update(revision=revision(), attempt="rollback-" + uuid.uuid4().hex)
                 phase = "rollback"
@@ -805,6 +822,7 @@ def main():
     apply.add_argument("attempt")
     apply.add_argument("expected")
     apply.add_argument("image")
+    apply.add_argument("mode", choices=("deploy", "restore"))
     smoke = sub.add_parser("offline-smoke")
     smoke.add_argument("attempt")
     smoke.add_argument("image")
@@ -841,7 +859,7 @@ def main():
                     sys.stdout.buffer.write(report.encode() + b"\n")
                     return 0 if passed else 1
                 else:
-                    result = host.apply(attempt, expected, args.image)
+                    result = host.apply(attempt, expected, args.image, getattr(args, "mode", "deploy"))
         print(json.dumps(result))
         return 0 if result["state"] in ("ready", "uncertain") else 1
     except (Hold, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:

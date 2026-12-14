@@ -13,6 +13,7 @@ import functools
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import signal
@@ -91,6 +92,12 @@ class Label(unittest.TestCase):
                 self.assertEqual(commands[:3], ["set -eu", "cd /opt/braveheart-governed/v3", expected])
                 self.assertIn(" /opt/braveheart-governed/v3/adapter.py ", commands[3])
 
+    def test_apply_requires_a_mode(self):
+        document = json.loads((_GOVERNED / "apply.json").read_text())
+        self.assertEqual(document["parameters"]["Mode"], {
+            "type": "String", "interpolationType": "ENV_VAR", "allowedPattern": "^(deploy|restore)$"})
+        self.assertTrue(document["mainSteps"][0]["inputs"]["runCommand"][3].endswith(' "${SSM_Mode:?Mode required}"'))
+
 
 class Observe(unittest.TestCase):
     """What Observe adds for a stage engine: running time, and the outcome of one attempt."""
@@ -162,6 +169,7 @@ class Docker:
 
     def __init__(self, never_ready=(), unlabeled=()):
         self.container, self.created, self.calls, self.local = None, [], [], set()
+        self.numbers = itertools.count(1)
         self.never_ready, self.unlabeled = set(never_ready), set(unlabeled)
 
     def image_id(self, image):
@@ -206,7 +214,7 @@ class Docker:
         self.created.append(image)
         self.calls.append(("create", image))
         self.container = {
-            "id": f"c-{len(self.created)}", "image": image, "image_id": self.image_id(image), "status": "created",
+            "id": f"c-{next(self.numbers)}", "image": image, "image_id": self.image_id(image), "status": "created",
             "restart": "no", "revision": labels["braveheart.revision"], "attempt": labels["braveheart.attempt"],
             "network_mode": "none", "pid": 0}
 
@@ -289,7 +297,7 @@ class Stopped(Deploys):
                 self.assertEqual(self.observe()["state"], "uncertain")
         self.docker.stop()
         container = self.docker.container
-        for change in ({"id": "c-9"}, {"network_mode": "default"}, {"restart": "always"}):
+        for change in ({"id": "c-99"}, {"network_mode": "default"}, {"restart": "always"}):
             with self.subTest(change=change):
                 self.docker.container = container | change
                 self.assertEqual(self.observe()["state"], "uncertain")
@@ -333,7 +341,7 @@ class Stopped(Deploys):
         deployed = self.apply("a-2", stopped["revision"], NEW)
         self.assertEqual((deployed["state"], self.observe("a-2")["state"]), ("ready", "ready"))
         self.docker.stop()
-        self.docker.container["id"] = "c-9"
+        self.docker.container["id"] = "c-99"
         self.assertEqual(self.observe()["state"], "uncertain")
 
     def test_a_container_that_appears_on_a_stopped_host_is_uncertain(self):
@@ -418,6 +426,122 @@ class Stopped(Deploys):
             self.assertEqual(self.apply("a-1", seed["revision"], NEW)["state"], "ready")
         self.assertEqual([len(names) for names in uploads], [1])
         self.assertIn("Aaaaaaa2", uploads[0][0])
+
+
+class Restore(Deploys):
+    def rejected(self):
+        """A host that runs a new image which something later found wanting."""
+        seed = self.seed()
+        deployed = self.apply("a-1", seed["revision"], NEW)
+        self.docker.calls.clear()
+        self.docker.created.clear()
+        return deployed
+
+    def test_restore_replaces_the_rejected_image(self):
+        deployed = self.rejected()
+        restored = self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        self.assertEqual((restored["state"], restored["image"], restored["attempt"]), ("ready", OLD, "a-1-restore-1"))
+        self.assertEqual(len(self.docker.named("kill")), 1)
+
+    def test_failed_restore_never_starts_the_rejected_image(self):
+        deployed = self.rejected()
+        self.docker.never_ready = {OLD}
+        failed = self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        self.assertEqual((failed["state"], self.docker.created, self.docker.container), ("failed", [OLD], None))
+        stopped = self.observe("a-1-restore-1")
+        self.assertEqual((stopped["state"], stopped["attempt"], stopped["image"], stopped["outcome"]),
+                         ("stopped", "a-1-restore-1", OLD, "failed"))
+
+    def test_a_failed_restore_can_be_tried_again(self):
+        deployed = self.rejected()
+        self.docker.never_ready = {OLD}
+        self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        self.docker.never_ready = set()
+        again = self.apply("a-1-restore-2", self.observe()["revision"], OLD, "restore")
+        self.assertEqual((again["state"], again["image"]), ("ready", OLD))
+
+    def test_restore_after_a_crash(self):
+        deployed = self.rejected()
+        self.docker.stop()
+        restored = self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        self.assertEqual((restored["state"], self.docker.named("kill")), ("ready", []))
+
+    def test_restore_uses_the_image_on_the_host(self):
+        deployed = self.rejected()
+        self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        self.assertEqual(self.docker.named("login") + self.docker.named("pull"), [])
+        self.docker.local.discard(NEW)
+        self.apply("a-2-restore-1", self.observe()["revision"], NEW, "restore")
+        self.assertEqual((len(self.docker.named("login")), self.docker.named("pull")), (1, [[NEW]]))
+
+    def test_restore_needs_no_check_label(self):
+        deployed = self.rejected()
+        self.docker.unlabeled = {OLD, OTHER}
+        self.assertEqual(self.apply("a-2", deployed["revision"], OTHER)["state"], "failed")
+        self.assertEqual(self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")["state"], "ready")
+
+    def test_restore_that_cannot_start_changes_nothing(self):
+        deployed = self.rejected()
+        before = self.docker.container.copy()
+        with mock.patch.object(adapter.Host, "environment", side_effect=adapter.Hold("missing secret")):
+            failed = self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        self.assertEqual((failed["state"], self.docker.container, self.docker.calls), ("failed", before, []))
+        self.assertEqual((self.observe()["state"], self.observe()["image"]), ("ready", NEW))
+
+    def test_the_mode_belongs_to_the_attempt(self):
+        deployed = self.rejected()
+        restored = self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+        stale = self.apply("a-1-restore-2", "rev-other", OLD, "restore")
+        calls = list(self.docker.calls)
+        self.assertEqual(self.apply("a-1-restore-1", deployed["revision"], OLD, "restore"), restored)
+        self.assertEqual((stale["state"], self.apply("a-1-restore-2", "rev-other", OLD, "restore")), ("rejected", stale))
+        for attempt, expected, image, mode in (
+            ("a-1-restore-1", deployed["revision"], OLD, "deploy"), ("a-1-restore-2", "rev-other", OLD, "deploy"),
+            ("a-1", self.observe()["revision"], NEW, "restore"),
+        ):
+            with self.subTest(attempt=attempt), self.assertRaisesRegex(adapter.Hold, "already binds different inputs"):
+                self.apply(attempt, expected, image, mode)
+        self.assertEqual(self.docker.calls, calls)
+
+    def test_a_drain_that_is_interrupted_never_signals_twice(self):
+        deployed = self.rejected()
+        inputs = ("a-1-restore-1", deployed["revision"], OLD, "restore")
+        with mock.patch.object(self.docker, "stop"):  # The bot is finishing a game.
+            with mock.patch.object(time, "sleep", side_effect=adapter.Hold("interrupted")), \
+                    self.assertRaisesRegex(adapter.Hold, "interrupted"):
+                self.apply(*inputs)
+        self.assertEqual(self.docker.container["status"], "running")
+        with mock.patch.object(time, "sleep", lambda _seconds: self.docker.container["image"] == NEW and self.docker.stop()):
+            self.assertEqual(self.apply(*inputs)["state"], "ready")
+        self.assertEqual(len(self.docker.named("kill")), 1)
+
+    def test_an_interrupted_restore_resumes_as_a_restore(self):
+        real = adapter.Host.drain, adapter.Host.launch
+        for phase in ("drain-old", "candidate", "drain-candidate"):
+            with self.subTest(phase=phase):
+                (self.root / "journal.sqlite3").unlink(missing_ok=True)
+                self.docker = Docker()
+                deployed = self.rejected()
+                self.docker.never_ready = {OLD}
+
+                def drain(this, attempt, name, wanted):
+                    real[0](this, attempt, name, wanted)
+                    if name == phase:
+                        raise adapter.Hold("interrupted")
+
+                def launch(this, wanted, env):
+                    real[1](this, wanted, env)
+                    raise adapter.Hold("interrupted")
+
+                name, stand_in = ("launch", launch) if phase == "candidate" else ("drain", drain)
+                with mock.patch.object(adapter.Host, name, stand_in), self.assertRaisesRegex(adapter.Hold, "interrupted"):
+                    self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")
+                self.assertEqual(self.observe("a-1-restore-1")["outcome"], "open")
+                self.assertEqual(self.apply("a-1-restore-1", deployed["revision"], OLD, "restore")["state"], "failed")
+                self.assertEqual((self.observe()["state"], self.observe()["image"]), ("stopped", OLD))
+                self.assertNotIn(NEW, self.docker.created)
+                killed = [container for container, in self.docker.named("kill")]
+                self.assertEqual(len(killed), len(set(killed)))
 
 
 class Details(unittest.TestCase):

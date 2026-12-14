@@ -90,8 +90,8 @@ def observe(name="watch"):
     return observed
 
 
-def apply(name, expected, image):
-    return doc("apply", Attempt=attempt(name), ExpectedRevision=expected["revision"], Image=image)
+def apply(name, expected, image, mode="deploy"):
+    return doc("apply", Attempt=attempt(name), ExpectedRevision=expected["revision"], Image=image, Mode=mode)
 
 
 def events():
