@@ -13,7 +13,7 @@ from pathlib import Path
 
 from backend import CHECK_LABEL, CONTAINER, FALLBACK_VALUE, LABEL_VALUE, REPO, ROOT, live
 
-HOME = Path("/opt/braveheart-governed/v2")
+HOME = Path("/opt/braveheart-governed/v3")
 JOURNAL = Path("/var/lib/braveheart-governed/journal.sqlite3")
 BASELINE, CANDIDATE, UNHEALTHY, CANNOT_START, MALFORMED, UNLISTED = (
     f"{REPO}@sha256:{digit * 64}" for digit in "abcdef")
@@ -70,9 +70,18 @@ def worker_accepts(raw, name, image, revision, chess=True):
     return report
 
 
-def observe(name="watch"):
+def look(name):
+    """Run the pinned Observe document and check the members that every report has."""
     observed = result(doc("observe", Attempt=attempt(name)))
-    assert set(observed) == {"state", "revision", "attempt", "image"}
+    assert list(observed) == ["revision", "attempt", "image", "state", "running_seconds", "outcome"]
+    assert (type(observed["running_seconds"]) is int) == (observed["state"] == "ready")
+    return observed
+
+
+def observe(name="watch"):
+    """Return the part of a report that an Apply receipt has too."""
+    observed = look(name)
+    del observed["running_seconds"], observed["outcome"]
     if observed["state"] == "ready":
         assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", observed["revision"])
         current = json.loads(CONTAINER.read_text())
@@ -156,12 +165,16 @@ def contract():
     change = apply("deploy", seed, CANDIDATE)
     wait_for(lambda: any(event["event"] == "signal" for event in events()))
     busy = observe("deploy")
-    assert busy["state"] == "busy"
+    assert busy["state"] == "busy" and look("deploy")["outcome"] is None
     assert result(apply("deploy", seed, CANDIDATE), 1) is None
     hold.unlink()
     deployed = result(change)
     assert deployed == observe("deploy") and deployed["image"] == CANDIDATE
     assert deployed["attempt"] == attempt("deploy") and deployed["revision"] != seed["revision"]
+    first = look("deploy")
+    assert first["outcome"] == "ready" and look("seed")["outcome"] == "ready" and look("never")["outcome"] == "unknown"
+    time.sleep(1.1)
+    assert look("deploy")["running_seconds"] > first["running_seconds"]
     snapshot = events()
     assert result(apply("deploy", seed, CANDIDATE)) == deployed
     assert result(apply("deploy", seed, UNHEALTHY), 1) is None
@@ -190,7 +203,11 @@ def contract():
     finally:
         helper.write_bytes(original)
 
+    before = look("deploy")["running_seconds"]
+    time.sleep(2)
     rejected = result(apply("failed-health", deployed, UNHEALTHY), 1)
+    assert look("failed-health")["outcome"] == "rolled-back"
+    assert look("stale")["outcome"] == "rejected" and look("deploy")["running_seconds"] < before + 2
     recovered = observe("failed-health")
     assert recovered["image"] == deployed["image"] and recovered["revision"] != deployed["revision"]
     assert recovered["attempt"] != attempt("failed-health")
@@ -220,6 +237,7 @@ def interrupted():
     assert observe("interrupted")["state"] == "busy"
     change.kill()
     change.communicate(timeout=5)
+    assert look("interrupted")["outcome"] == "open"
     uncertain = observe("interrupted")
     assert uncertain["state"] == "uncertain"
     assert result(apply("other", seed, UNHEALTHY), 1) is None

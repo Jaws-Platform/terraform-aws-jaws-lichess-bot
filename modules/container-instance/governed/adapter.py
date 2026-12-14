@@ -26,13 +26,14 @@ CONFIG = Path("/etc/braveheart-governed/config.env")
 RECORDS = ROOT / "records"
 RECORDS_STATE = ROOT / "records-state"
 NAME = "app"
+PROC = Path("/proc")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 ECR = re.compile(r"[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9]+(?:[._/-][a-z0-9]+)*")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 DOCKER_STATE = (
     "[{{json .Id}},{{json .Config.Image}},{{json .Image}},{{json .State.Status}},"
     '{{json .HostConfig.RestartPolicy.Name}},{{json (index .Config.Labels "braveheart.revision")}},'
-    '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}}]'
+    '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}},{{json .State.Pid}}]'
 )
 # The image check. Contract docs/image-check.md specifies the label, the limits and the result.
 CHECK_LABEL = "io.github.jaws-platform.check.v1"
@@ -305,7 +306,7 @@ def actual():
         raise Hold("container name is ambiguous")
     raw = docker("container", "inspect", "--format", DOCKER_STATE, ids[0], timeout=5)
     return dict(zip(
-        ("id", "image", "image_id", "status", "restart", "revision", "attempt", "network_mode"),
+        ("id", "image", "image_id", "status", "restart", "revision", "attempt", "network_mode", "pid"),
         json.loads(raw),
     ))
 
@@ -319,6 +320,26 @@ def matches(container, wanted):
 def observation(state, current=None):
     current = current or {}
     return {key: current.get(key, "") for key in ("revision", "attempt", "image")} | {"state": state}
+
+
+# Observe's own members when it could not read the journal.
+UNREAD = {"running_seconds": None, "outcome": None}
+
+
+def running_seconds(pid, proc=None):
+    """How long a container's main process has run.
+
+    Both numbers come from the kernel's clock, which starts at boot. Docker's StartedAt
+    is wall-clock time, so correcting the host's clock would look like a restart.
+    """
+    proc = proc or PROC
+    try:
+        # The process name is in parentheses and may contain any character.
+        fields = (proc / str(int(pid)) / "stat").read_text().rpartition(") ")[2].split()
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return max(0, int(float((proc / "uptime").read_text().split()[0]) - started))
+    except (OSError, ValueError, TypeError, IndexError):
+        raise Hold("the container's process could not be read") from None
 
 
 def flush_records(config, records, final):
@@ -383,6 +404,12 @@ class Journal:
 
     def attempt(self, attempt):
         return self.db.execute("SELECT * FROM attempts WHERE attempt=?", (attempt,)).fetchone()
+
+    def outcome(self, attempt):
+        row = self.attempt(attempt)
+        if row is None:
+            return "unknown"
+        return "open" if row["outcome"] is None else json.loads(row["outcome"])["state"]
 
     def claim(self, attempt, expected, image):
         with self.db:
@@ -452,19 +479,29 @@ class Host:
         if not sep or repo != self.repository or not DIGEST.fullmatch(digest):
             raise Hold("image must pin a digest in the enrolled ECR repository")
 
-    def observe(self):
+    def observe(self, attempt):
+        """Report the host, and what became of one attempt."""
+        state, current, seconds = self.look()
+        return observation(state, current) | {"running_seconds": seconds, "outcome": self.journal.outcome(attempt)}
+
+    def look(self):
         current = self.journal.current()
-        if self.journal.pending():
-            return observation("uncertain")
-        if current and self.running(current):
-            return observation("ready", current)
-        return observation("uncertain")
+        if current and not self.journal.pending():
+            container = self.running(current)
+            if container:
+                try:
+                    return "ready", current, running_seconds(container["pid"])
+                except Hold:
+                    pass  # It exited after Docker answered. The next look sees that.
+        return "uncertain", None, None
 
     def running(self, wanted):
+        """Return the one container if it is the wanted one and runs, or None."""
         expected = wanted | {"status": "running"}
         if self.offline:
             expected["network_mode"] = "none"
-        return matches(actual(), expected)
+        container = actual()
+        return container if matches(container, expected) else None
 
     def offline_smoke(self, attempt, image):
         self.validate_image(image)
@@ -656,7 +693,7 @@ class Host:
             if expected is None:
                 if previous is not None or actual() is not None:
                     raise Hold("initialization requires an empty dedicated host")
-            elif previous is None or self.observe()["state"] != "ready":
+            elif previous is None or self.look()[0] != "ready":
                 raise Hold("the running predecessor cannot be verified")
             elif expected != previous["revision"]:
                 return journal.reject(attempt, expected, image, previous)
@@ -754,7 +791,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if observing:
-                    print(json.dumps(observation("busy")))
+                    print(json.dumps(observation("busy") | UNREAD))
                     return 0
                 raise Hold("another host operation owns the lock") from None
             records = runpy.run_path(str(Path(__file__).with_name("container-records-sync.py")))
@@ -763,7 +800,7 @@ def main():
                 db.row_factory = sqlite3.Row
                 host = Host(config, records, Journal(db))
                 if observing:
-                    result = host.observe()
+                    result = host.observe(attempt)
                 elif args.operation == "sync-records":
                     host.ship(final=False)
                     return 0
@@ -779,7 +816,7 @@ def main():
         detail = str(exc) if isinstance(exc, Hold) else type(exc).__name__
         print(f"braveheart-governed: {detail}", file=sys.stderr)
         if observing:
-            print(json.dumps(observation("uncertain")))
+            print(json.dumps(observation("uncertain") | UNREAD))
             return 0
         return 1
 

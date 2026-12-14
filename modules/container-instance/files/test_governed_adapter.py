@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import signal
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -83,8 +84,66 @@ class Label(unittest.TestCase):
         for name in ("apply", "observe", "offline-smoke"):
             with self.subTest(document=name):
                 commands = json.loads((_GOVERNED / f"{name}.json").read_text())["mainSteps"][0]["inputs"]["runCommand"]
-                self.assertEqual(commands[:3], ["set -eu", "cd /opt/braveheart-governed/v2", expected])
-                self.assertIn(" /opt/braveheart-governed/v2/adapter.py ", commands[3])
+                self.assertEqual(commands[:3], ["set -eu", "cd /opt/braveheart-governed/v3", expected])
+                self.assertIn(" /opt/braveheart-governed/v3/adapter.py ", commands[3])
+
+
+class Observe(unittest.TestCase):
+    """What Observe adds for a stage engine: running time, and the outcome of one attempt."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.proc = Path(directory.name)
+        (self.proc / "uptime").write_text("1000.50 1.00\n")
+        (self.proc / "42").mkdir()
+        # A process name may hold spaces and parentheses. Field 22 is the start time in clock ticks.
+        (self.proc / "42" / "stat").write_text("42 (a b) c) S " + " ".join(["0"] * 18) + " 40000 7 8\n")
+        database = sqlite3.connect(":memory:")
+        self.addCleanup(database.close)
+        database.row_factory = sqlite3.Row
+        self.journal = adapter.Journal(database)
+        self.host = host()
+        self.host.journal = self.journal
+        self.current = {"id": "c-1", "revision": "rev-1", "attempt": "a-1", "image": IMAGE, "image_id": "sha256:1"}
+        self.journal.claim("a-1", "", IMAGE)
+        self.journal.finish("a-1", "ready", self.current)
+
+    def container(self, **changes):
+        return self.current | {"status": "running", "restart": "no", "network_mode": "none", "pid": 42} | changes
+
+    def observe(self, attempt, **changes):
+        with mock.patch.object(adapter, "actual", lambda: self.container(**changes)), \
+                mock.patch.object(adapter, "PROC", self.proc), mock.patch.object(os, "sysconf", lambda _name: 100):
+            return self.host.observe(attempt)
+
+    def test_running_seconds(self):
+        with mock.patch.object(os, "sysconf", lambda _name: 100):
+            self.assertEqual(adapter.running_seconds(42, self.proc), 600)
+            for gone in (43, 0, None):
+                with self.subTest(pid=gone), self.assertRaises(adapter.Hold):
+                    adapter.running_seconds(gone, self.proc)
+
+    def test_outcome_names_the_attempt_that_was_asked_about(self):
+        self.journal.claim("a-2", "rev-1", IMAGE)
+        self.assertEqual([self.journal.outcome(name) for name in ("a-1", "a-2", "a-3")], ["ready", "open", "unknown"])
+
+    def test_ready(self):
+        report = self.observe("a-1")
+        self.assertEqual(report, {"revision": "rev-1", "attempt": "a-1", "image": IMAGE, "state": "ready",
+                                  "running_seconds": 600, "outcome": "ready"})
+        self.assertEqual(self.observe("other")["outcome"], "unknown")
+
+    def test_a_container_that_exits_while_it_is_read_is_uncertain(self):
+        report = self.observe("a-1", pid=43)
+        self.assertEqual((report["state"], report["revision"], report["running_seconds"]), ("uncertain", "", None))
+        self.assertEqual(report["outcome"], "ready")
+
+    def test_an_open_attempt_is_uncertain(self):
+        self.journal.claim("a-2", "rev-1", IMAGE)
+        report = self.observe("a-2")
+        self.assertEqual((report["state"], report["running_seconds"], report["outcome"]), ("uncertain", None, "open"))
+        self.assertEqual(self.observe("a-1")["outcome"], "ready")
 
 
 class Details(unittest.TestCase):
