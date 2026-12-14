@@ -2,8 +2,8 @@
 set -eu
 scenario=${1:?scenario required}
 mkdir -m 0700 /fixture-state /etc/braveheart-governed
-mkdir -p /opt/braveheart-governed/v2 /fixture-bin
-install -m 0644 /source/governed/adapter.py /source/files/container-records-sync.py /opt/braveheart-governed/v2/
+mkdir -p /opt/braveheart-governed/v3 /fixture-bin
+install -m 0644 /source/governed/adapter.py /source/files/container-records-sync.py /opt/braveheart-governed/v3/
 install -m 0755 /source/governed/fixture/backend.py /fixture-bin/backend
 ln -s backend /fixture-bin/docker
 ln -s backend /fixture-bin/aws

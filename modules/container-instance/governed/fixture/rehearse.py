@@ -5,15 +5,16 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from backend import CHECK_LABEL, CONTAINER, FALLBACK_VALUE, LABEL_VALUE, REPO, ROOT, live
+from backend import CHECK_LABEL, CONTAINER, FALLBACK_VALUE, LABEL_VALUE, REPO, ROOT, emit, live
 
-HOME = Path("/opt/braveheart-governed/v2")
+HOME = Path("/opt/braveheart-governed/v3")
 JOURNAL = Path("/var/lib/braveheart-governed/journal.sqlite3")
 BASELINE, CANDIDATE, UNHEALTHY, CANNOT_START, MALFORMED, UNLISTED = (
     f"{REPO}@sha256:{digit * 64}" for digit in "abcdef")
@@ -70,9 +71,18 @@ def worker_accepts(raw, name, image, revision, chess=True):
     return report
 
 
-def observe(name="watch"):
+def look(name):
+    """Run the pinned Observe document and check the members that every report has."""
     observed = result(doc("observe", Attempt=attempt(name)))
-    assert set(observed) == {"state", "revision", "attempt", "image"}
+    assert list(observed) == ["revision", "attempt", "image", "state", "running_seconds", "outcome"]
+    assert (type(observed["running_seconds"]) is int) == (observed["state"] == "ready")
+    return observed
+
+
+def observe(name="watch"):
+    """Return the part of a report that an Apply receipt has too."""
+    observed = look(name)
+    del observed["running_seconds"], observed["outcome"]
     if observed["state"] == "ready":
         assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", observed["revision"])
         current = json.loads(CONTAINER.read_text())
@@ -81,8 +91,8 @@ def observe(name="watch"):
     return observed
 
 
-def apply(name, expected, image):
-    return doc("apply", Attempt=attempt(name), ExpectedRevision=expected["revision"], Image=image)
+def apply(name, expected, image, mode="deploy"):
+    return doc("apply", Attempt=attempt(name), ExpectedRevision=expected["revision"], Image=image, Mode=mode)
 
 
 def events():
@@ -156,12 +166,16 @@ def contract():
     change = apply("deploy", seed, CANDIDATE)
     wait_for(lambda: any(event["event"] == "signal" for event in events()))
     busy = observe("deploy")
-    assert busy["state"] == "busy"
+    assert busy["state"] == "busy" and look("deploy")["outcome"] is None
     assert result(apply("deploy", seed, CANDIDATE), 1) is None
     hold.unlink()
     deployed = result(change)
     assert deployed == observe("deploy") and deployed["image"] == CANDIDATE
     assert deployed["attempt"] == attempt("deploy") and deployed["revision"] != seed["revision"]
+    first = look("deploy")
+    assert first["outcome"] == "ready" and look("seed")["outcome"] == "ready" and look("never")["outcome"] == "unknown"
+    time.sleep(1.1)
+    assert look("deploy")["running_seconds"] > first["running_seconds"]
     snapshot = events()
     assert result(apply("deploy", seed, CANDIDATE)) == deployed
     assert result(apply("deploy", seed, UNHEALTHY), 1) is None
@@ -190,10 +204,14 @@ def contract():
     finally:
         helper.write_bytes(original)
 
+    before = look("deploy")["running_seconds"]
+    time.sleep(2)
     rejected = result(apply("failed-health", deployed, UNHEALTHY), 1)
+    assert look("failed-health")["outcome"] == "rolled-back"
+    assert look("stale")["outcome"] == "rejected" and look("deploy")["running_seconds"] < before + 2
     recovered = observe("failed-health")
     assert recovered["image"] == deployed["image"] and recovered["revision"] != deployed["revision"]
-    assert recovered["attempt"] != attempt("failed-health")
+    assert recovered["attempt"] == "rollback-" + attempt("failed-health")
     assert rejected == recovered | {"state": "rolled-back"}
     snapshot = events()
     assert result(apply("failed-health", deployed, UNHEALTHY), 1) == rejected
@@ -220,6 +238,7 @@ def interrupted():
     assert observe("interrupted")["state"] == "busy"
     change.kill()
     change.communicate(timeout=5)
+    assert look("interrupted")["outcome"] == "open"
     uncertain = observe("interrupted")
     assert uncertain["state"] == "uncertain"
     assert result(apply("other", seed, UNHEALTHY), 1) is None
@@ -359,6 +378,56 @@ def check():
             "wide_report_bytes": wide_bytes, "output_past_limit_kept_details": long["details"] is not None}
 
 
+def crash():
+    """Kill the bot in the middle of a game. It gets no chance to finish or to record a result."""
+    container = json.loads(CONTAINER.read_text())
+    unfinished = Path(container["volume"]) / "game - Crashed1.pgn"
+    unfinished.write_text('[Site "https://lichess.org/Crashed1"]\n[UTCDate "2026.12.04"]\n[Result "*"]\n\n1. e4\n')
+    os.kill(container["pid"], signal.SIGKILL)
+    wait_for(lambda: not live(container))
+    emit("identity-released", image=container["image"], crashed=True)
+
+
+def recover():
+    seed = bootstrap()
+
+    def signals():
+        return [event["image"] for event in events() if event["event"] == "signal"]
+
+    def created():
+        return [event["image"] for event in events() if event["event"] == "created"]
+
+    # A crashed bot is stopped, not uncertain, and a deploy replaces it without signaling it.
+    crash()
+    crashed = look("seed")
+    assert crashed == seed | {"state": "stopped", "running_seconds": None, "outcome": "ready"}
+    deployed = result(apply("deploy", seed, CANDIDATE))
+    assert deployed == observe("deploy") and deployed["image"] == CANDIDATE and signals() == []
+
+    restored = result(apply("deploy-restore-1", deployed, BASELINE, "restore"))
+    assert restored == observe("deploy-restore-1") and restored["image"] == BASELINE and signals() == [CANDIDATE]
+
+    # A restore whose image is not ready stops the host. It never starts the image it replaced.
+    second = result(apply("second", restored, CANDIDATE))
+    before = created()
+    failed = result(apply("second-restore-1", second, UNHEALTHY, "restore"), 1)
+    stopped = look("second-restore-1")
+    assert created() == before + [UNHEALTHY] and not CONTAINER.exists()
+    assert (stopped["state"], stopped["outcome"], stopped["image"]) == ("stopped", "failed", UNHEALTHY)
+    assert stopped["attempt"] == attempt("second-restore-1")
+    assert failed == {key: stopped[key] for key in ("revision", "attempt", "image")} | {"state": "failed"}
+    snapshot = events()
+    assert result(apply("second-restore-1", second, UNHEALTHY, "restore"), 1) == failed
+    assert result(apply("second-restore-1", second, UNHEALTHY), 1) is None and events() == snapshot
+
+    recovered = result(apply("second-restore-2", stopped, BASELINE, "restore"))
+    assert recovered == observe("second-restore-2") and recovered["image"] == BASELINE
+    assert not list((ROOT / "archive").rglob("*Crashed1*"))
+    return proof(seed, "a crashed bot and a failed restore", crashed=crashed, deployed=deployed, restored=restored,
+                 stopped=stopped, recovered=recovered)
+
+
 if __name__ == "__main__":
-    scenario = {"contract": contract, "interrupted": interrupted, "offline": offline, "check": check}[sys.argv[1]]
+    scenario = {"contract": contract, "interrupted": interrupted, "offline": offline, "check": check,
+                "recover": recover}[sys.argv[1]]
     print(json.dumps(scenario(), indent=2))

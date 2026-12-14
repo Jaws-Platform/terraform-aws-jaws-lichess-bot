@@ -26,13 +26,14 @@ CONFIG = Path("/etc/braveheart-governed/config.env")
 RECORDS = ROOT / "records"
 RECORDS_STATE = ROOT / "records-state"
 NAME = "app"
+PROC = Path("/proc")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 ECR = re.compile(r"[0-9]{12}\.dkr\.ecr\.[a-z0-9-]+\.amazonaws\.com/[a-z0-9]+(?:[._/-][a-z0-9]+)*")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 DOCKER_STATE = (
     "[{{json .Id}},{{json .Config.Image}},{{json .Image}},{{json .State.Status}},"
     '{{json .HostConfig.RestartPolicy.Name}},{{json (index .Config.Labels "braveheart.revision")}},'
-    '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}}]'
+    '{{json (index .Config.Labels "braveheart.attempt")}},{{json .HostConfig.NetworkMode}},{{json .State.Pid}}]'
 )
 # The image check. Contract docs/image-check.md specifies the label, the limits and the result.
 CHECK_LABEL = "io.github.jaws-platform.check.v1"
@@ -305,7 +306,7 @@ def actual():
         raise Hold("container name is ambiguous")
     raw = docker("container", "inspect", "--format", DOCKER_STATE, ids[0], timeout=5)
     return dict(zip(
-        ("id", "image", "image_id", "status", "restart", "revision", "attempt", "network_mode"),
+        ("id", "image", "image_id", "status", "restart", "revision", "attempt", "network_mode", "pid"),
         json.loads(raw),
     ))
 
@@ -319,6 +320,42 @@ def matches(container, wanted):
 def observation(state, current=None):
     current = current or {}
     return {key: current.get(key, "") for key in ("revision", "attempt", "image")} | {"state": state}
+
+
+def rollback_of(attempt):
+    """Name the host's own way back after its attempt, so that the Worker can recognise it."""
+    name = "rollback-" + attempt
+    return name if LABEL.fullmatch(name) else "rollback-" + uuid.uuid4().hex
+
+
+def stopped_record(revision, attempt, source):
+    """What the journal keeps when a change ends with nothing running.
+
+    The revision is that of the last container, and the image is the one to go back to.
+    Version 2 finds no container that matches this, so it reports uncertainty.
+    """
+    return {"revision": revision, "attempt": attempt, "image": source["image"], "image_id": source["image_id"],
+            "id": "", "stopped": True}
+
+
+# Observe's own members when it could not read the journal.
+UNREAD = {"running_seconds": None, "outcome": None}
+
+
+def running_seconds(pid, proc=None):
+    """How long a container's main process has run.
+
+    Both numbers come from the kernel's clock, which starts at boot. Docker's StartedAt
+    is wall-clock time, so correcting the host's clock would look like a restart.
+    """
+    proc = proc or PROC
+    try:
+        # The process name is in parentheses and may contain any character.
+        fields = (proc / str(int(pid)) / "stat").read_text().rpartition(") ")[2].split()
+        started = int(fields[19]) / os.sysconf("SC_CLK_TCK")
+        return max(0, int(float((proc / "uptime").read_text().split()[0]) - started))
+    except (OSError, ValueError, TypeError, IndexError):
+        raise Hold("the container's process could not be read") from None
 
 
 def flush_records(config, records, final):
@@ -361,6 +398,9 @@ def flush_records(config, records, final):
     records["mark_shipped"](RECORDS_STATE)
 
 
+VERSION_3 = "v3:"
+
+
 class Journal:
     def __init__(self, db):
         self.db = db
@@ -370,6 +410,10 @@ class Journal:
             CREATE TABLE IF NOT EXISTS attempts (
                 attempt TEXT PRIMARY KEY, expected TEXT NOT NULL, image TEXT NOT NULL,
                 phase TEXT NOT NULL, candidate TEXT, outcome TEXT
+            );
+            -- Version 2 shares this file and inserts into attempts by position, so its columns are fixed.
+            CREATE TABLE IF NOT EXISTS plans (
+                attempt TEXT PRIMARY KEY, mode TEXT NOT NULL, stopped INTEGER NOT NULL
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt ON attempts ((1)) WHERE outcome IS NULL;
         """)
@@ -384,13 +428,37 @@ class Journal:
     def attempt(self, attempt):
         return self.db.execute("SELECT * FROM attempts WHERE attempt=?", (attempt,)).fetchone()
 
-    def claim(self, attempt, expected, image):
-        with self.db:
-            self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'prepare', NULL, NULL)", (attempt, expected, image))
+    def outcome(self, attempt):
+        row = self.attempt(attempt)
+        if row is None:
+            return "unknown"
+        return "open" if row["outcome"] is None else json.loads(row["outcome"])["state"]
 
-    def reject(self, attempt, expected, image, current):
+    def plan(self, attempt):
+        """Return an attempt's mode, and whether the host was stopped when it began."""
+        row = self.db.execute("SELECT mode, stopped FROM plans WHERE attempt=?", (attempt,)).fetchone()
+        return (row["mode"], bool(row["stopped"])) if row else ("deploy", False)
+
+    def stored(self, attempt, phase):
+        """Version 2 would finish a restore, or a deploy from a stopped host, by starting an image that
+        must stay off. It holds at a phase it does not know, so those attempts store a name of their own.
+        """
+        return phase if self.plan(attempt) == ("deploy", False) else VERSION_3 + phase
+
+    def phase(self, attempt):
+        phase = self.attempt(attempt)["phase"]
+        return phase[len(VERSION_3):] if phase.startswith(VERSION_3) else phase
+
+    def claim(self, attempt, expected, image, mode="deploy", stopped=False):
+        with self.db:
+            self.db.execute("INSERT INTO plans VALUES (?, ?, ?)", (attempt, mode, stopped))
+            self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, NULL, NULL)",
+                            (attempt, expected, image, self.stored(attempt, "prepare")))
+
+    def reject(self, attempt, expected, image, mode, current):
         receipt = observation("rejected", current)
         with self.db:
+            self.db.execute("INSERT INTO plans VALUES (?, ?, 0)", (attempt, mode))
             self.db.execute(
                 "INSERT INTO attempts VALUES (?, ?, ?, 'rejected', NULL, ?)",
                 (attempt, expected, image, json.dumps(receipt)),
@@ -401,7 +469,7 @@ class Journal:
         with self.db:
             self.db.execute(
                 "UPDATE attempts SET phase=?, candidate=coalesce(?, candidate) WHERE attempt=?",
-                (phase, json.dumps(candidate) if candidate else None, attempt),
+                (self.stored(attempt, phase), json.dumps(candidate) if candidate else None, attempt),
             )
 
     def finish(self, attempt, status, current):
@@ -452,19 +520,39 @@ class Host:
         if not sep or repo != self.repository or not DIGEST.fullmatch(digest):
             raise Hold("image must pin a digest in the enrolled ECR repository")
 
-    def observe(self):
-        current = self.journal.current()
-        if self.journal.pending():
-            return observation("uncertain")
-        if current and self.running(current):
-            return observation("ready", current)
-        return observation("uncertain")
+    def observe(self, attempt):
+        """Report the host, and what became of one attempt."""
+        try:
+            state, current, seconds = self.look()
+        except Hold as exc:
+            # The journal can still say what became of the attempt.
+            print(f"braveheart-governed: {exc}", file=sys.stderr)
+            state, current, seconds = "uncertain", None, None
+        return observation(state, current) | {"running_seconds": seconds, "outcome": self.journal.outcome(attempt)}
 
-    def running(self, wanted):
-        expected = wanted | {"status": "running"}
+    def look(self):
+        current = self.journal.current()
+        if not current or self.journal.pending():
+            return "uncertain", None, None
+        container = actual()
+        if self.enrolled(container, current, "running"):
+            try:
+                return "ready", current, running_seconds(container["pid"])
+            except Hold:
+                return "uncertain", None, None  # It exited after Docker answered. The next look sees that.
+        gone = container is None and current.get("stopped")
+        if gone or self.enrolled(container, current, "exited"):
+            return "stopped", current, None
+        return "uncertain", None, None
+
+    def enrolled(self, container, wanted, status):
+        expected = wanted | {"status": status}
         if self.offline:
             expected["network_mode"] = "none"
-        return matches(actual(), expected)
+        return matches(container, expected)
+
+    def running(self, wanted):
+        return self.enrolled(actual(), wanted, "running")
 
     def offline_smoke(self, attempt, image):
         self.validate_image(image)
@@ -529,6 +617,13 @@ class Host:
                 raise Hold("retained predecessor does not match its running image ID")
         return self.image_id(image)
 
+    def retained(self, image):
+        """Find the image a restore goes back to. Only fetch it if the host no longer has it."""
+        try:
+            return self.image_id(image)
+        except CommandRejected:
+            return self.pull(image, None)
+
     def resolved_environment(self):
         env = self.container_env.copy()
         for entry in self.config["SECRET_PARAMETERS"].split():
@@ -565,7 +660,7 @@ class Host:
         if container:
             if not matches(container, wanted):
                 raise Hold("unexpected container during drain")
-            if container["status"] == "running" and self.journal.attempt(attempt)["phase"] == phase:
+            if container["status"] == "running" and self.journal.phase(attempt) == phase:
                 # The intent is durable before SIGINT. A lost acknowledgement must
                 # never turn into a second SIGINT (the bot can abort the game).
                 self.journal.move(attempt, phase + "-signaled")
@@ -640,42 +735,55 @@ class Host:
             return wanted | {"id": ready["id"]}
         return None
 
-    def apply(self, attempt, expected, image):
+    def apply(self, attempt, expected, image, mode="deploy"):
+        """Replace what the host runs, or what it last ran.
+
+        If a deploy's image is not ready, the host goes back to the image it was running.
+        If a restore's image is not ready, the host stops, because the image it replaced was rejected.
+        """
         self.validate_image(image)
         journal = self.journal
         previous = journal.current()
         receipt = journal.attempt(attempt)
         if receipt:
-            if (expected or "", image) != (receipt["expected"], receipt["image"]):
+            if (expected or "", image, mode) != (receipt["expected"], receipt["image"], journal.plan(attempt)[0]):
                 raise Hold("attempt already binds different inputs")
             if receipt["outcome"] is not None:
                 return json.loads(receipt["outcome"])
         else:
             if journal.pending():
                 raise Hold("a different attempt needs reconciliation")
+            state = None
             if expected is None:
                 if previous is not None or actual() is not None:
                     raise Hold("initialization requires an empty dedicated host")
-            elif previous is None or self.observe()["state"] != "ready":
-                raise Hold("the running predecessor cannot be verified")
-            elif expected != previous["revision"]:
-                return journal.reject(attempt, expected, image, previous)
-            journal.claim(attempt, expected or "", image)
+            else:
+                state = self.look()[0]
+                if state not in ("ready", "stopped"):
+                    raise Hold("the running predecessor cannot be verified")
+                if expected != previous["revision"]:
+                    return journal.reject(attempt, expected, image, mode, previous)
+            journal.claim(attempt, expected or "", image, mode, stopped=state == "stopped")
+        stopped = journal.plan(attempt)[1]
 
         with contextlib.ExitStack() as stack:
             try:
                 env_path = stack.enter_context(self.environment())
             except (Hold, OSError, ValueError) as exc:
-                if journal.attempt(attempt)["phase"] != "prepare":
+                if journal.phase(attempt) != "prepare":
                     raise
                 print(f"braveheart-governed: runtime environment preparation failed ({type(exc).__name__})",
                       file=sys.stderr)
                 return journal.finish(attempt, "failed", previous)
-            phase = journal.attempt(attempt)["phase"]
+            phase = journal.phase(attempt)
             if phase == "prepare":
                 try:
-                    image_id = self.pull(image, previous)
-                    if self.offline:
+                    if mode == "restore":
+                        image_id = self.retained(image)
+                    else:
+                        # A host that was stopped is not rolled back, so it needs no predecessor image.
+                        image_id = self.pull(image, None if stopped else previous)
+                    if self.offline and mode == "deploy":
                         # An image that cannot be checked must not replace one that can.
                         check, argv = self.check_command(image, image_id)
                         if not argv:
@@ -701,8 +809,11 @@ class Host:
                 self.drain(attempt, "drain-candidate", candidate)
                 if previous is None:
                     return journal.finish(attempt, "failed", None)
+                if stopped or mode == "restore":
+                    good = candidate if mode == "restore" else previous
+                    return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, good))
                 candidate = {key: previous[key] for key in ("image", "image_id")}
-                candidate.update(revision=revision(), attempt="rollback-" + uuid.uuid4().hex)
+                candidate.update(revision=revision(), attempt=rollback_of(attempt))
                 phase = "rollback"
                 journal.move(attempt, phase, candidate)
             if phase == "rollback":
@@ -713,7 +824,7 @@ class Host:
                 journal.move(attempt, phase)
             if phase.startswith("drain-rollback"):
                 self.drain(attempt, "drain-rollback", candidate)
-                return journal.finish(attempt, "failed", None)
+                return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, previous))
             raise Hold("unrecognized attempt phase")
 
 
@@ -736,6 +847,7 @@ def main():
     apply.add_argument("attempt")
     apply.add_argument("expected")
     apply.add_argument("image")
+    apply.add_argument("mode", choices=("deploy", "restore"))
     smoke = sub.add_parser("offline-smoke")
     smoke.add_argument("attempt")
     smoke.add_argument("image")
@@ -754,7 +866,7 @@ def main():
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 if observing:
-                    print(json.dumps(observation("busy")))
+                    print(json.dumps(observation("busy") | UNREAD))
                     return 0
                 raise Hold("another host operation owns the lock") from None
             records = runpy.run_path(str(Path(__file__).with_name("container-records-sync.py")))
@@ -763,7 +875,7 @@ def main():
                 db.row_factory = sqlite3.Row
                 host = Host(config, records, Journal(db))
                 if observing:
-                    result = host.observe()
+                    result = host.observe(attempt)
                 elif args.operation == "sync-records":
                     host.ship(final=False)
                     return 0
@@ -772,14 +884,14 @@ def main():
                     sys.stdout.buffer.write(report.encode() + b"\n")
                     return 0 if passed else 1
                 else:
-                    result = host.apply(attempt, expected, args.image)
+                    result = host.apply(attempt, expected, args.image, getattr(args, "mode", "deploy"))
         print(json.dumps(result))
-        return 0 if result["state"] in ("ready", "uncertain") else 1
+        return 0 if observing or result["state"] == "ready" else 1
     except (Hold, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
         detail = str(exc) if isinstance(exc, Hold) else type(exc).__name__
         print(f"braveheart-governed: {detail}", file=sys.stderr)
         if observing:
-            print(json.dumps(observation("uncertain")))
+            print(json.dumps(observation("uncertain") | UNREAD))
             return 0
         return 1
 

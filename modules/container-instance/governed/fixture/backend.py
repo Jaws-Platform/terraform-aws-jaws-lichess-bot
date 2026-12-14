@@ -117,7 +117,7 @@ def docker(*args):
         result = ("running" if live(container) else "exited") if "pid" in container else "created"
         print(json.dumps([container["id"], container["image"], image_id(container["image"]),
                           result, container["restart"], container["revision"], container["attempt"],
-                          container["network_mode"]]))
+                          container["network_mode"], container["pid"] if live(container) else 0]))
     elif op == "create":
         assert container is None and "--pull=never" in params and "--restart=no" in params
         network = params[params.index("--network") + 1] if "--network" in params else "default"
