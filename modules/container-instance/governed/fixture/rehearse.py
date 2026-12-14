@@ -211,7 +211,7 @@ def contract():
     assert look("stale")["outcome"] == "rejected" and look("deploy")["running_seconds"] < before + 2
     recovered = observe("failed-health")
     assert recovered["image"] == deployed["image"] and recovered["revision"] != deployed["revision"]
-    assert recovered["attempt"] != attempt("failed-health")
+    assert recovered["attempt"] == "rollback-" + attempt("failed-health")
     assert rejected == recovered | {"state": "rolled-back"}
     snapshot = events()
     assert result(apply("failed-health", deployed, UNHEALTHY), 1) == rejected

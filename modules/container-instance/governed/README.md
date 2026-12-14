@@ -80,7 +80,7 @@ Observe prints one JSON object and succeeds in every state:
 | `state` | One of the states below |
 | `revision`, `attempt`, `image` | What the host runs, or last ran. Empty when `busy` or `uncertain` |
 | `running_seconds` | How long the container's main process has run, when `ready`. Otherwise null. It comes from the kernel's clock since boot, so correcting the host's clock does not change it. It starts again after a restart |
-| `outcome` | What became of the attempt named in the request: `ready`, `rejected`, `failed`, `rolled-back`, `open` while it is unfinished, or `unknown`. Null when the journal could not be read |
+| `outcome` | What became of the attempt named in the request: `ready`, `rejected`, `failed`, `rolled-back`, `open` while it is unfinished, or `unknown`. Null only when `busy` or when the journal could not be read |
 
 | State | Meaning |
 | --- | --- |
@@ -100,20 +100,21 @@ Apply takes `Attempt`, `ExpectedRevision`, `Image` and `Mode`. It starts from `r
 | --- | --- | --- |
 | The revision differs from the one given | `rejected` | Unchanged |
 | Preparation failed: a secret, the pull, or no usable check | `failed` | Unchanged |
-| A deploy's image was not ready | `rolled-back` | `ready` on the previous image, with a new revision |
+| A deploy's image was not ready | `rolled-back` | `ready` on the previous image, with a new revision and the attempt `rollback-ATTEMPT` |
 | The same, and the previous image was not ready either | `failed` | `stopped` |
 | The same, and the host was stopped before | `failed` | `stopped` |
 | A restore's image was not ready | `failed` | `stopped` |
 
-After a change that ends with nothing running, Observe names the last container's revision and the attempt that ended this way. Its image is the one to go back to: the previous image after a deploy, or the requested image after a restore. It never names a deploy's image that was not ready.
+After a change that ends with nothing running, Observe names the last container's revision and the attempt that ended this way. Its image is the last one that was ready, after a deploy, or the requested one, after a restore. It never names a deploy's image that was not ready. **It is not a verdict on that image:** an image can be ready once and crash later, so a release engine keeps its own record of the last good one.
 
 ## Move from version 2
 
 Install version 3 at its own path beside version 2, and register new versions of all three documents. Both share the journal, the records and `config.env`.
 
 - **Worker.** Do not bind version 3's Observe to Worker v0.10.0 or earlier. It refuses a report with members it does not know. Version 3's Apply also requires `Mode`, which those Workers do not send.
-- **Open attempts.** Finish an attempt with the version that began it. Version 2 does not know about modes and would roll a restore back to the rejected image.
+- **Open attempts.** Finish an attempt with the version that began it. Version 2 refuses to finish a restore, or a deploy from a stopped host, because it would start an image that must stay off. Version 3 finishes what version 2 began, as a deploy.
 - **Going back.** Version 2 reports a `stopped` host as `uncertain` and refuses to change it. Bring the host to `ready` with version 3 first.
+- **From version 1.** All of this holds for a host that goes from version 1 straight to version 3.
 
 ## Move from version 1
 
@@ -135,7 +136,7 @@ Apply runs as a systemd transient service so loss of the SSM waiter leaves the o
 
 After a crash or a reboot, Observe reports `stopped`, and Apply can replace the stopped container. It uploads the finished games first and never signals a container that has already exited. A game that was cut off has no result, so its record stays on the host and is not uploaded. No boot service starts the bot again.
 
-If Observe reports `uncertain` and no attempt is open, the host needs its owner: a container was removed, replaced or changed by hand. Keep releases held while the owner verifies the container identity and the records. A fresh dedicated replacement requires its own approved host binding and proof the prior identity has exited or is fenced.
+If Observe reports `uncertain` and no attempt is open, the host needs its owner. Either a container was removed, replaced or changed by hand, or the host is empty: an initialization failed, or version 1 or 2 ended a failed rollback with nothing running. Initialize an empty host again. Otherwise keep releases held while the owner verifies the container identity and the records. A fresh dedicated replacement requires its own approved host binding and proof the prior identity has exited or is fenced.
 
 For an intentional rollback from a healthy successor, submit a new attempt with the current revision, the retained digest and `Mode` set to `restore`. Verify a fresh revision, the restored image and the stage's gate. In a live stage, also confirm singleton identity ownership and the predecessor's archived records. Preserve both rollout and rollback records.
 

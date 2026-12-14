@@ -216,7 +216,7 @@ class Docker:
         self.container = {
             "id": f"c-{next(self.numbers)}", "image": image, "image_id": self.image_id(image), "status": "created",
             "restart": "no", "revision": labels["braveheart.revision"], "attempt": labels["braveheart.attempt"],
-            "network_mode": "none", "pid": 0}
+            "network_mode": "none" if "--network" in args else "default", "pid": 0}
 
     def start(self, _container):
         self.container.update(status="running", pid=42)
@@ -224,7 +224,8 @@ class Docker:
     def logs(self, *_args):
         return "" if self.container["image"] in self.never_ready else CONFIG["HEALTH_LOG_PATTERN"]
 
-    def kill(self, _signal, container):
+    def kill(self, signal_option, container):
+        assert signal_option == "--signal=SIGINT", "any other signal would cut a game off"
         self.calls.append(("kill", container))
         self.stop()
 
@@ -239,6 +240,8 @@ class Docker:
 
 class Deploys(unittest.TestCase):
     """A host whose Docker, secrets and uploads are replaced, with a real journal on disk."""
+
+    config = CONFIG
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -267,7 +270,7 @@ class Deploys(unittest.TestCase):
         with contextlib.closing(sqlite3.connect(self.root / "journal.sqlite3")) as database:
             database.row_factory = sqlite3.Row
             with mock.patch.dict(os.environ):
-                yield module.Host(CONFIG, records={}, journal=module.Journal(database))
+                yield module.Host(self.config, records={}, journal=module.Journal(database))
 
     def apply(self, attempt, expected, image, *mode):
         with self.host() as running, contextlib.redirect_stderr(io.StringIO()):
@@ -284,6 +287,29 @@ class Deploys(unittest.TestCase):
         self.docker.calls.clear()
         self.docker.created.clear()
         return ready
+
+
+class Live(Deploys):
+    """A stage that plays real games."""
+
+    config = CONFIG | {"CONTAINER_ENV": "", "HEALTH_LOG_PATTERN": "awaiting challenges"}
+
+    def setUp(self):
+        super().setUp()
+        self.log = "Welcome FixtureBot!\nYou're connected and awaiting challenges.\n"
+        self.docker.logs = lambda *_args: self.log
+
+    def test_readiness_needs_the_bot_to_be_signed_in(self):
+        seed = self.seed()
+        self.assertEqual(self.docker.container["network_mode"], "default")
+        self.log = "You're connected and awaiting challenges.\n"
+        self.assertEqual(self.apply("a-1", seed["revision"], NEW)["state"], "failed")
+        self.assertEqual(self.observe()["state"], "stopped")
+
+    def test_a_deploy_reads_no_check_label(self):
+        seed = self.seed()
+        self.docker.unlabeled = {OLD, NEW}
+        self.assertEqual(self.apply("a-1", seed["revision"], NEW)["state"], "ready")
 
 
 class CommandLine(Deploys):
@@ -310,6 +336,13 @@ class CommandLine(Deploys):
             fcntl.flock(lock, fcntl.LOCK_EX)
             self.assertEqual(self.main("observe", "seed"), (0, {
                 "revision": "", "attempt": "", "image": "", "state": "busy", "running_seconds": None, "outcome": None}))
+
+    def test_the_outcome_survives_a_docker_that_does_not_answer(self):
+        self.seed()
+        with mock.patch.object(self.docker, "ps", side_effect=adapter.Hold("docker ps failed")):
+            status, report = self.main("observe", "seed")
+        self.assertEqual((status, report["state"], report["running_seconds"], report["outcome"]),
+                         (0, "uncertain", None, "ready"))
 
     def test_apply_succeeds_only_when_ready(self):
         seed = self.seed()
@@ -358,6 +391,19 @@ class Stopped(Deploys):
                          ("stopped", "a-1", OLD, "failed"))
         self.assertNotIn(stopped["revision"], ("", seed["revision"]))
         self.assertEqual(failed, {key: stopped[key] for key in ("revision", "attempt", "image")} | {"state": "failed"})
+
+    def test_a_rollback_is_named_after_its_attempt(self):
+        seed = self.seed()
+        self.docker.never_ready = {BAD}
+        rolled_back = self.apply("a-1", seed["revision"], BAD)
+        self.assertEqual((rolled_back["state"], rolled_back["attempt"], rolled_back["image"]),
+                         ("rolled-back", "rollback-a-1", OLD))
+        self.docker.stop()
+        report = self.observe("a-1")
+        self.assertEqual((report["state"], report["attempt"], report["outcome"]), ("stopped", "rollback-a-1", "rolled-back"))
+        longest = "a" * 128
+        name = self.apply("a-2", report["revision"], OLD)["revision"]
+        self.assertTrue(adapter.LABEL.fullmatch(self.apply(longest, name, BAD)["attempt"]))
 
     def test_failed_rollback_leaves_a_stopped_host(self):
         seed = self.seed()
@@ -422,26 +468,77 @@ class Stopped(Deploys):
         self.assertEqual(self.observe()["state"], "uncertain")
         self.assertEqual(self.apply("again", None, OLD)["state"], "ready")
 
-    def test_version_2_reads_a_stopped_record_as_uncertain(self):
+    def version2(self):
         try:
             source = subprocess.run(["git", "show", "v0.4.0:./governed/adapter.py"], cwd=_GOVERNED.parent,
                                     check=True, capture_output=True)
         except (OSError, subprocess.CalledProcessError):
+            if os.environ.get("CI"):
+                raise
             self.skipTest("needs git and the v0.4.0 tag")
         path = self.root / "version2.py"
         path.write_bytes(source.stdout)
-        version2 = _load("governed_adapter_v2", path)
-        seed = self.seed()
-        self.docker.never_ready = {OLD, BAD}
-        self.apply("a-1", seed["revision"], BAD)
-        stopped = self.observe()
-        self.docker.calls.clear()
-        with mock.patch.object(version2, "command", self.command), self.host(version2) as old:
-            self.assertEqual(old.observe(), {"revision": "", "attempt": "", "image": "", "state": "uncertain"})
-            for expected in (stopped["revision"], None):
-                with self.assertRaises(version2.Hold):
-                    old.apply("a-2", expected, NEW)
-        self.assertEqual((self.observe(), self.docker.calls), (stopped, []))
+        module = _load("governed_adapter_v2", path)
+        for patch in (mock.patch.object(module, "command", self.command),
+                      mock.patch.object(module, "RECORDS", self.root / "records"),
+                      mock.patch.object(module.Host, "environment", lambda _host: contextlib.nullcontext("env")),
+                      mock.patch.object(module.Host, "ship", lambda _host, final: None)):
+            patch.start()
+            self.addCleanup(patch.stop)
+        return module
+
+    def test_version_2_reads_a_stopped_host_as_uncertain(self):
+        version2 = self.version2()
+
+        def crashed(seed):
+            self.docker.stop()
+
+        def failed_rollback(seed):
+            self.docker.never_ready = {OLD, BAD}
+            self.apply("a-1", seed["revision"], BAD)
+
+        def failed_restore(seed):
+            self.docker.never_ready = {BAD}
+            self.apply("a-1", seed["revision"], BAD, "restore")
+
+        for end in (crashed, failed_rollback, failed_restore):
+            with self.subTest(end=end.__name__):
+                (self.root / "journal.sqlite3").unlink(missing_ok=True)
+                self.docker = Docker()
+                end(self.seed())
+                stopped = self.observe()
+                self.assertEqual(stopped["state"], "stopped")
+                self.docker.calls.clear()
+                with self.host(version2) as old:
+                    self.assertEqual(old.observe(), {"revision": "", "attempt": "", "image": "", "state": "uncertain"})
+                    for expected in (stopped["revision"], None):
+                        with self.assertRaises(version2.Hold):
+                            old.apply("a-2", expected, NEW)
+                self.assertEqual((self.observe(), self.docker.calls), (stopped, []))
+
+    def test_version_2_cannot_finish_what_it_does_not_understand(self):
+        """It would start a rejected image after a restore, or the old image on a host that was off."""
+        version2 = self.version2()
+        for case, mode, stopped in (("restore", "restore", False), ("deploy from stopped", "deploy", True)):
+            for method in ("pull", "drain", "launch"):
+                with self.subTest(case=case, interrupted=method):
+                    (self.root / "journal.sqlite3").unlink(missing_ok=True)
+                    self.docker = Docker()
+                    seed = self.seed()
+                    if stopped:
+                        self.docker.stop()
+                    self.docker.never_ready = {BAD}
+                    inputs = ("a-1", seed["revision"], BAD)
+                    with mock.patch.object(adapter.Host, method, side_effect=KeyboardInterrupt), \
+                            self.assertRaises(KeyboardInterrupt):
+                        self.apply(*inputs, mode)
+                    before = self.docker.container and dict(self.docker.container)
+                    self.docker.calls.clear()
+                    with self.host(version2) as old, self.assertRaises((version2.Hold, TypeError)):
+                        old.apply(*inputs)
+                    self.assertEqual((self.docker.container, self.docker.calls), (before, []))
+                    self.assertEqual(self.apply(*inputs, mode)["state"], "failed")
+                    self.assertEqual((self.docker.created, self.observe()["state"]), ([BAD], "stopped"))
 
     def test_an_unfinished_game_does_not_block(self):
         records = _load("container_records_sync", _GOVERNED.parent / "files" / "container-records-sync.py")
@@ -545,6 +642,21 @@ class Restore(Deploys):
             with mock.patch.object(time, "sleep", side_effect=adapter.Hold("interrupted")), \
                     self.assertRaisesRegex(adapter.Hold, "interrupted"):
                 self.apply(*inputs)
+        self.assertEqual(self.docker.container["status"], "running")
+        with mock.patch.object(time, "sleep", lambda _seconds: self.docker.container["image"] == NEW and self.docker.stop()):
+            self.assertEqual(self.apply(*inputs)["state"], "ready")
+        self.assertEqual(len(self.docker.named("kill")), 1)
+
+    def test_a_signal_with_no_answer_is_never_sent_again(self):
+        deployed = self.rejected()
+        inputs = ("a-1-restore-1", deployed["revision"], OLD, "restore")
+
+        def unanswered(_signal, container):
+            self.docker.calls.append(("kill", container))
+            raise adapter.Hold("docker kill failed (TimeoutExpired)")
+
+        with mock.patch.object(self.docker, "kill", unanswered), self.assertRaisesRegex(adapter.Hold, "docker kill"):
+            self.apply(*inputs)
         self.assertEqual(self.docker.container["status"], "running")
         with mock.patch.object(time, "sleep", lambda _seconds: self.docker.container["image"] == NEW and self.docker.stop()):
             self.assertEqual(self.apply(*inputs)["state"], "ready")

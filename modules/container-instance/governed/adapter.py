@@ -322,6 +322,12 @@ def observation(state, current=None):
     return {key: current.get(key, "") for key in ("revision", "attempt", "image")} | {"state": state}
 
 
+def rollback_of(attempt):
+    """Name the host's own way back after its attempt, so that the Worker can recognise it."""
+    name = "rollback-" + attempt
+    return name if LABEL.fullmatch(name) else "rollback-" + uuid.uuid4().hex
+
+
 def stopped_record(revision, attempt, source):
     """What the journal keeps when a change ends with nothing running.
 
@@ -392,6 +398,9 @@ def flush_records(config, records, final):
     records["mark_shipped"](RECORDS_STATE)
 
 
+VERSION_3 = "v3:"
+
+
 class Journal:
     def __init__(self, db):
         self.db = db
@@ -430,10 +439,21 @@ class Journal:
         row = self.db.execute("SELECT mode, stopped FROM plans WHERE attempt=?", (attempt,)).fetchone()
         return (row["mode"], bool(row["stopped"])) if row else ("deploy", False)
 
+    def stored(self, attempt, phase):
+        """Version 2 would finish a restore, or a deploy from a stopped host, by starting an image that
+        must stay off. It holds at a phase it does not know, so those attempts store a name of their own.
+        """
+        return phase if self.plan(attempt) == ("deploy", False) else VERSION_3 + phase
+
+    def phase(self, attempt):
+        phase = self.attempt(attempt)["phase"]
+        return phase[len(VERSION_3):] if phase.startswith(VERSION_3) else phase
+
     def claim(self, attempt, expected, image, mode="deploy", stopped=False):
         with self.db:
             self.db.execute("INSERT INTO plans VALUES (?, ?, ?)", (attempt, mode, stopped))
-            self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'prepare', NULL, NULL)", (attempt, expected, image))
+            self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, ?, NULL, NULL)",
+                            (attempt, expected, image, self.stored(attempt, "prepare")))
 
     def reject(self, attempt, expected, image, mode, current):
         receipt = observation("rejected", current)
@@ -449,7 +469,7 @@ class Journal:
         with self.db:
             self.db.execute(
                 "UPDATE attempts SET phase=?, candidate=coalesce(?, candidate) WHERE attempt=?",
-                (phase, json.dumps(candidate) if candidate else None, attempt),
+                (self.stored(attempt, phase), json.dumps(candidate) if candidate else None, attempt),
             )
 
     def finish(self, attempt, status, current):
@@ -502,7 +522,12 @@ class Host:
 
     def observe(self, attempt):
         """Report the host, and what became of one attempt."""
-        state, current, seconds = self.look()
+        try:
+            state, current, seconds = self.look()
+        except Hold as exc:
+            # The journal can still say what became of the attempt.
+            print(f"braveheart-governed: {exc}", file=sys.stderr)
+            state, current, seconds = "uncertain", None, None
         return observation(state, current) | {"running_seconds": seconds, "outcome": self.journal.outcome(attempt)}
 
     def look(self):
@@ -635,7 +660,7 @@ class Host:
         if container:
             if not matches(container, wanted):
                 raise Hold("unexpected container during drain")
-            if container["status"] == "running" and self.journal.attempt(attempt)["phase"] == phase:
+            if container["status"] == "running" and self.journal.phase(attempt) == phase:
                 # The intent is durable before SIGINT. A lost acknowledgement must
                 # never turn into a second SIGINT (the bot can abort the game).
                 self.journal.move(attempt, phase + "-signaled")
@@ -745,12 +770,12 @@ class Host:
             try:
                 env_path = stack.enter_context(self.environment())
             except (Hold, OSError, ValueError) as exc:
-                if journal.attempt(attempt)["phase"] != "prepare":
+                if journal.phase(attempt) != "prepare":
                     raise
                 print(f"braveheart-governed: runtime environment preparation failed ({type(exc).__name__})",
                       file=sys.stderr)
                 return journal.finish(attempt, "failed", previous)
-            phase = journal.attempt(attempt)["phase"]
+            phase = journal.phase(attempt)
             if phase == "prepare":
                 try:
                     if mode == "restore":
@@ -788,7 +813,7 @@ class Host:
                     good = candidate if mode == "restore" else previous
                     return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, good))
                 candidate = {key: previous[key] for key in ("image", "image_id")}
-                candidate.update(revision=revision(), attempt="rollback-" + uuid.uuid4().hex)
+                candidate.update(revision=revision(), attempt=rollback_of(attempt))
                 phase = "rollback"
                 journal.move(attempt, phase, candidate)
             if phase == "rollback":
