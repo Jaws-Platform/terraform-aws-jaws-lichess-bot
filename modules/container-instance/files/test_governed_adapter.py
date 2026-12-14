@@ -286,6 +286,40 @@ class Deploys(unittest.TestCase):
         return ready
 
 
+class CommandLine(Deploys):
+    """What SSM sees: one JSON object, and an exit status."""
+
+    def main(self, *args):
+        output = io.StringIO()
+        with mock.patch.object(adapter, "ROOT", self.root), mock.patch.object(sys, "argv", ["adapter.py", *args]), \
+                mock.patch.object(adapter.runpy, "run_path", lambda _path: {"load_config": lambda _config: CONFIG}), \
+                mock.patch.dict(os.environ), mock.patch.object(os, "umask"), \
+                contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
+            status = adapter.main()
+        return status, json.loads(output.getvalue() or "null")
+
+    def test_observe_succeeds_in_every_state(self):
+        self.assertEqual(self.main("observe", "watch")[1]["state"], "uncertain")
+        seed = self.seed()
+        for state in ("ready", "stopped"):
+            with self.subTest(state=state):
+                status, report = self.main("observe", "seed")
+                self.assertEqual((status, report["state"], report["revision"]), (0, state, seed["revision"]))
+            self.docker.stop()
+        with (self.root / "adapter.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(self.main("observe", "seed"), (0, {
+                "revision": "", "attempt": "", "image": "", "state": "busy", "running_seconds": None, "outcome": None}))
+
+    def test_apply_succeeds_only_when_ready(self):
+        seed = self.seed()
+        self.docker.never_ready = {BAD}
+        self.assertEqual(self.main("apply", "a-1", seed["revision"], NEW, "deploy")[0], 0)
+        deployed = self.observe()
+        self.assertEqual(self.main("apply", "a-2", deployed["revision"], BAD, "restore")[0], 1)
+        self.assertEqual((self.observe()["state"], self.observe()["image"]), ("stopped", BAD))
+
+
 class Stopped(Deploys):
     def test_an_exited_container_is_stopped(self):
         seed = self.seed()
@@ -389,10 +423,11 @@ class Stopped(Deploys):
         self.assertEqual(self.apply("again", None, OLD)["state"], "ready")
 
     def test_version_2_reads_a_stopped_record_as_uncertain(self):
-        source = subprocess.run(["git", "show", "v0.4.0:./governed/adapter.py"], cwd=_GOVERNED.parent,
-                                capture_output=True)
-        if source.returncode:
-            self.skipTest("this checkout has no v0.4.0 tag")
+        try:
+            source = subprocess.run(["git", "show", "v0.4.0:./governed/adapter.py"], cwd=_GOVERNED.parent,
+                                    check=True, capture_output=True)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest("needs git and the v0.4.0 tag")
         path = self.root / "version2.py"
         path.write_bytes(source.stdout)
         version2 = _load("governed_adapter_v2", path)

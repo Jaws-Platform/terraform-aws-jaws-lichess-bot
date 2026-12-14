@@ -28,7 +28,7 @@
         "runCommand": [
           "set -eu",
           "cd /opt/braveheart-governed/v3",
-          "printf '%s\\n' '0cee3c6b95af0d2252b2a9d88f4bc2bd1b984846c64e80ae29dade84634d5237  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
+          "printf '%s\\n' '14de80c1c451abbdb4d95a64567226d3066f625b70258fbd748e68d859519fd4  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
           "exec /usr/bin/python3 /opt/braveheart-governed/v3/adapter.py offline-smoke \"${SSM_Attempt:?Attempt required}\" \"${SSM_Image:?Image required}\""
         ]
       }

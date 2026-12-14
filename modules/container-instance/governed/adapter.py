@@ -861,7 +861,7 @@ def main():
                 else:
                     result = host.apply(attempt, expected, args.image, getattr(args, "mode", "deploy"))
         print(json.dumps(result))
-        return 0 if result["state"] in ("ready", "uncertain") else 1
+        return 0 if observing or result["state"] == "ready" else 1
     except (Hold, OSError, ValueError, KeyError, sqlite3.Error, subprocess.SubprocessError) as exc:
         detail = str(exc) if isinstance(exc, Hold) else type(exc).__name__
         print(f"braveheart-governed: {detail}", file=sys.stderr)
