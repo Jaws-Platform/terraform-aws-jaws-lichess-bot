@@ -23,7 +23,7 @@
         "runCommand": [
           "set -eu",
           "cd /opt/braveheart-governed/v3",
-          "printf '%s\\n' 'ebe551235be38e3f6c813f89e3d851d6c368ad67131b9f2d4610277180f62e28  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
+          "printf '%s\\n' '9b2de0ee008ffb92655b112536613bda127fd53654110dcbcd1331f6dd0db83e  adapter.py' 'c60dd9c4f5ab627ff66e89f6485f8528663037fd15d8cb1312224eadd05820d6  container-records-sync.py' | /usr/bin/sha256sum --check --status",
           "exec /usr/bin/python3 /opt/braveheart-governed/v3/adapter.py observe \"${SSM_Attempt:?Attempt required}\""
         ]
       }

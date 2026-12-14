@@ -322,6 +322,16 @@ def observation(state, current=None):
     return {key: current.get(key, "") for key in ("revision", "attempt", "image")} | {"state": state}
 
 
+def stopped_record(revision, attempt, source):
+    """What the journal keeps when a change ends with nothing running.
+
+    The revision is that of the last container, and the image is the one to go back to.
+    Version 2 finds no container that matches this, so it reports uncertainty.
+    """
+    return {"revision": revision, "attempt": attempt, "image": source["image"], "image_id": source["image_id"],
+            "id": "", "stopped": True}
+
+
 # Observe's own members when it could not read the journal.
 UNREAD = {"running_seconds": None, "outcome": None}
 
@@ -392,6 +402,10 @@ class Journal:
                 attempt TEXT PRIMARY KEY, expected TEXT NOT NULL, image TEXT NOT NULL,
                 phase TEXT NOT NULL, candidate TEXT, outcome TEXT
             );
+            -- Version 2 shares this file and inserts into attempts by position, so its columns are fixed.
+            CREATE TABLE IF NOT EXISTS plans (
+                attempt TEXT PRIMARY KEY, mode TEXT NOT NULL, stopped INTEGER NOT NULL
+            );
             CREATE UNIQUE INDEX IF NOT EXISTS one_active_attempt ON attempts ((1)) WHERE outcome IS NULL;
         """)
 
@@ -411,8 +425,14 @@ class Journal:
             return "unknown"
         return "open" if row["outcome"] is None else json.loads(row["outcome"])["state"]
 
-    def claim(self, attempt, expected, image):
+    def plan(self, attempt):
+        """Return an attempt's mode, and whether the host was stopped when it began."""
+        row = self.db.execute("SELECT mode, stopped FROM plans WHERE attempt=?", (attempt,)).fetchone()
+        return (row["mode"], bool(row["stopped"])) if row else ("deploy", False)
+
+    def claim(self, attempt, expected, image, mode="deploy", stopped=False):
         with self.db:
+            self.db.execute("INSERT INTO plans VALUES (?, ?, ?)", (attempt, mode, stopped))
             self.db.execute("INSERT INTO attempts VALUES (?, ?, ?, 'prepare', NULL, NULL)", (attempt, expected, image))
 
     def reject(self, attempt, expected, image, current):
@@ -486,22 +506,27 @@ class Host:
 
     def look(self):
         current = self.journal.current()
-        if current and not self.journal.pending():
-            container = self.running(current)
-            if container:
-                try:
-                    return "ready", current, running_seconds(container["pid"])
-                except Hold:
-                    pass  # It exited after Docker answered. The next look sees that.
+        if not current or self.journal.pending():
+            return "uncertain", None, None
+        container = actual()
+        if self.enrolled(container, current, "running"):
+            try:
+                return "ready", current, running_seconds(container["pid"])
+            except Hold:
+                return "uncertain", None, None  # It exited after Docker answered. The next look sees that.
+        gone = container is None and current.get("stopped")
+        if gone or self.enrolled(container, current, "exited"):
+            return "stopped", current, None
         return "uncertain", None, None
 
-    def running(self, wanted):
-        """Return the one container if it is the wanted one and runs, or None."""
-        expected = wanted | {"status": "running"}
+    def enrolled(self, container, wanted, status):
+        expected = wanted | {"status": status}
         if self.offline:
             expected["network_mode"] = "none"
-        container = actual()
-        return container if matches(container, expected) else None
+        return matches(container, expected)
+
+    def running(self, wanted):
+        return self.enrolled(actual(), wanted, "running")
 
     def offline_smoke(self, attempt, image):
         self.validate_image(image)
@@ -690,14 +715,18 @@ class Host:
         else:
             if journal.pending():
                 raise Hold("a different attempt needs reconciliation")
+            state = None
             if expected is None:
                 if previous is not None or actual() is not None:
                     raise Hold("initialization requires an empty dedicated host")
-            elif previous is None or self.look()[0] != "ready":
-                raise Hold("the running predecessor cannot be verified")
-            elif expected != previous["revision"]:
-                return journal.reject(attempt, expected, image, previous)
-            journal.claim(attempt, expected or "", image)
+            else:
+                state = self.look()[0]
+                if state not in ("ready", "stopped"):
+                    raise Hold("the running predecessor cannot be verified")
+                if expected != previous["revision"]:
+                    return journal.reject(attempt, expected, image, previous)
+            journal.claim(attempt, expected or "", image, stopped=state == "stopped")
+        _, stopped = journal.plan(attempt)
 
         with contextlib.ExitStack() as stack:
             try:
@@ -711,7 +740,8 @@ class Host:
             phase = journal.attempt(attempt)["phase"]
             if phase == "prepare":
                 try:
-                    image_id = self.pull(image, previous)
+                    # A host that was stopped is not rolled back, so it needs no predecessor image.
+                    image_id = self.pull(image, None if stopped else previous)
                     if self.offline:
                         # An image that cannot be checked must not replace one that can.
                         check, argv = self.check_command(image, image_id)
@@ -738,6 +768,8 @@ class Host:
                 self.drain(attempt, "drain-candidate", candidate)
                 if previous is None:
                     return journal.finish(attempt, "failed", None)
+                if stopped:
+                    return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, previous))
                 candidate = {key: previous[key] for key in ("image", "image_id")}
                 candidate.update(revision=revision(), attempt="rollback-" + uuid.uuid4().hex)
                 phase = "rollback"
@@ -750,7 +782,7 @@ class Host:
                 journal.move(attempt, phase)
             if phase.startswith("drain-rollback"):
                 self.drain(attempt, "drain-rollback", candidate)
-                return journal.finish(attempt, "failed", None)
+                return journal.finish(attempt, "failed", stopped_record(candidate["revision"], attempt, previous))
             raise Hold("unrecognized attempt phase")
 
 
