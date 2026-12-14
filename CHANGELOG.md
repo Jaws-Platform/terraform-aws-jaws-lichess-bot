@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.0](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/compare/v0.4.0...v0.5.0) (2026-12-14)
+
+
+### ⚠ BREAKING CHANGES
+
+* **container-instance:** replace stopped containers and restore without the rejected image ([#28](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/issues/28))
+
+### Features
+
+* **container-instance:** replace stopped containers and restore without the rejected image ([#28](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/issues/28)) ([048306d](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/commit/048306de563ab359ac803ac1649f7f916e1555d3))
+
 ## [0.4.0](https://github.com/Jaws-Platform/terraform-aws-jaws-lichess-bot/compare/v0.3.0...v0.4.0) (2026-12-13)
 
 
